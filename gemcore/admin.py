@@ -98,6 +98,7 @@ class ParserConfigAdmin(admin.ModelAdmin):
         "when",
         "what",
         "amount",
+        "amount_transform",
         "notes",
         "ignore_rows",
         "country",

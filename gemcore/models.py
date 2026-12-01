@@ -72,6 +72,20 @@ def month_year_iter(start, end):
         yield date(y, m + 1, 1)
 
 
+class AmountTransform(models.TextChoices):
+    SIGNED = "signed", "Preserve sign"
+    REVERSED = "reversed", "Reverse sign"
+    LEGACY_DEBIT = "legacy_debit", "Legacy debit"
+
+    def apply(self, value):
+        result = value
+        if self == AmountTransform.REVERSED:
+            result = -value
+        elif self == AmountTransform.LEGACY_DEBIT:
+            result = -abs(value)
+        return result
+
+
 class ParserConfig(models.Model):
     name = models.TextField(unique=True)
     country = models.CharField(
@@ -96,6 +110,19 @@ class ParserConfig(models.Model):
         size=2,
         help_text="Indexes start at 0, comma separated list of naturals.",
     )
+    amount_transform = ArrayField(
+        base_field=models.CharField(
+            max_length=12, choices=AmountTransform.choices
+        ),
+        size=2,
+        default=list,
+        blank=True,
+        help_text=(
+            "Comma-separated transforms matching the amount indexes: signed "
+            "preserves the sign; reversed reverses it; legacy_debit uses the "
+            "negative absolute value. Leave blank for the original behavior."
+        ),
+    )
     notes = ArrayField(
         base_field=models.PositiveSmallIntegerField(),
         default=list,
@@ -109,8 +136,68 @@ class ParserConfig(models.Model):
         help_text="Indexes start at 0, comma separated list of strings.",
     )
 
+    class Meta:
+        constraints = [
+            models.CheckConstraint(
+                condition=models.Q(amount__len__gte=1, amount__len__lte=2),
+                name="parserconfig_amount_count",
+            ),
+            models.CheckConstraint(
+                condition=(
+                    models.Q(amount_transform=[])
+                    | models.Q(amount_transform__len=models.F("amount__len"))
+                ),
+                name="parserconfig_transform_count",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    amount_transform__contained_by=AmountTransform.values
+                ),
+                name="parserconfig_transform_choices",
+            ),
+        ]
+
     def __str__(self):
         return self.name
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        if self.amount:
+            if any(
+                isinstance(index, bool)
+                or not isinstance(index, int)
+                or index < 0
+                for index in self.amount
+            ):
+                errors["amount"] = (
+                    "Amount indexes must be nonnegative integers."
+                )
+            elif len(set(self.amount)) != len(self.amount):
+                errors["amount"] = "Amount indexes must not be repeated."
+        if self.amount_transform and len(self.amount_transform) != len(
+            self.amount or []
+        ):
+            errors["amount_transform"] = (
+                "Provide one transform for each amount index."
+            )
+        if errors:
+            raise ValidationError(errors)
+
+    @property
+    def amount_columns(self):
+        if self.amount_transform:
+            transforms = [
+                AmountTransform(value) for value in self.amount_transform
+            ]
+        elif len(self.amount) == 1:
+            transforms = [AmountTransform.SIGNED]
+        else:
+            transforms = [
+                AmountTransform.LEGACY_DEBIT,
+                AmountTransform.SIGNED,
+            ]
+        return tuple(zip(self.amount, transforms, strict=True))
 
 
 class Book(models.Model):

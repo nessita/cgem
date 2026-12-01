@@ -6,6 +6,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 
 from django.conf import settings
 from django.contrib.auth import SESSION_KEY
+from django.contrib.messages import get_messages
 from django.core.exceptions import ImproperlyConfigured
 from django.http import HttpResponse, HttpResponseRedirect
 from django.template import engines
@@ -310,6 +311,42 @@ class HtmxRedirectMiddlewareTestCase(SimpleTestCase):
                 response = self.response_for(original, htmx=True)
                 self.assertIs(response, original)
                 self.assertNotIn("HX-Redirect", response.headers)
+
+
+class LoadFromFileViewTestCase(BaseTestCase):
+    def test_headers_and_zero_amount_rows_are_reported_as_ignored(self):
+        user = self.factory.make_user()
+        book = self.factory.make_book(users=[user])
+        config = self.factory.make_parser_config(
+            country="UY", when=[0], what=[1], amount=[2], ignore_rows=1
+        )
+        account = self.factory.make_account(users=[user], parser_config=config)
+        self.client.force_login(user)
+        response = self.client.post(
+            reverse("load-from-file", args=[book.slug]),
+            {
+                "account": account.pk,
+                "csv_content": (
+                    "Date,Description,Amount\n"
+                    "2026-11-25,Zero movement,0\n"
+                    "2026-11-26,Purchase,-12.50\n"
+                ),
+            },
+        )
+        self.assertRedirects(
+            response,
+            reverse("entries", args=[book.slug]),
+            fetch_redirect_response=False,
+        )
+        messages = [
+            str(message) for message in get_messages(response.wsgi_request)
+        ]
+        self.assertIs(
+            any("1 entries added" in message for message in messages), True
+        )
+        self.assertIn("Rows ignored: 2.", messages)
+        self.assertEqual(Entry.objects.filter(account=account).count(), 1)
+        self.assertIs(Entry.objects.filter(amount=0).exists(), False)
 
 
 class LoginViewTestCase(BaseTestCase):

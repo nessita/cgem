@@ -12,8 +12,10 @@ from django.utils.timezone import now, override
 from gemcore.constants import TAGS
 from gemcore.models import (
     Account,
+    AmountTransform,
     Asset,
     Entry,
+    ParserConfig,
     TagRegex,
     utc_today,
     validate_tagregex,
@@ -39,6 +41,136 @@ class UTCTodayTestCase(SimpleTestCase):
                     result = utc_today()
                     self.assertIs(type(result), date)
                     self.assertEqual(result, instant.date())
+
+
+class ParserConfigTestCase(BaseTestCase):
+    def make_config(self, **kwargs):
+        return ParserConfig(
+            name="Parser configuration",
+            country="UY",
+            when=[0],
+            what=[1],
+            **kwargs,
+        )
+
+    def test_amount_configurations(self):
+        configurations = (
+            {"amount": [0]},
+            {"amount": [2, 3]},
+            {"amount": [2], "amount_transform": ["signed"]},
+            {"amount": [2], "amount_transform": ["reversed"]},
+            {
+                "amount": [2, 3],
+                "amount_transform": ["reversed", "signed"],
+            },
+        )
+        for values in configurations:
+            with self.subTest(values=values):
+                self.make_config(**values).full_clean()
+
+    def test_amount_indexes_are_required_and_limited_to_two(self):
+        for amount in (None, [], [0, 1, 2], [-1], [True], [0, 0]):
+            with self.subTest(amount=amount):
+                with self.assertRaisesMessage(ValidationError, "amount"):
+                    self.make_config(amount=amount).full_clean()
+
+    def test_explicit_transforms_must_match_amount_indexes(self):
+        cases = (
+            ([0], ["signed", "signed"]),
+            ([0, 1], ["reversed"]),
+        )
+        for amount, transforms in cases:
+            with self.subTest(amount=amount, transforms=transforms):
+                config = self.make_config(
+                    amount=amount, amount_transform=transforms
+                )
+                with self.assertRaisesMessage(
+                    ValidationError, "one transform for each amount index"
+                ):
+                    config.full_clean()
+
+    def test_transform_choices(self):
+        for value in AmountTransform.values:
+            with self.subTest(value=value):
+                config = self.make_config(amount=[2], amount_transform=[value])
+                config.name = f"Parser configuration {value}"
+                config.full_clean()
+                config.save()
+                config.refresh_from_db()
+                self.assertEqual(config.amount_transform, [value])
+        for value in (
+            "absolute",
+            "income",
+            "expense",
+            "unknown",
+            "",
+        ):
+            with self.subTest(value=value):
+                config = self.make_config(amount=[2], amount_transform=[value])
+                with self.assertRaisesMessage(
+                    ValidationError, "amount_transform"
+                ):
+                    config.full_clean()
+
+    def test_default_preserves_original_transformations(self):
+        single = self.make_config(amount=[2])
+        self.assertEqual(single.amount_columns, ((2, AmountTransform.SIGNED),))
+        double = self.make_config(amount=[2, 3])
+        self.assertEqual(
+            double.amount_columns,
+            ((2, AmountTransform.LEGACY_DEBIT), (3, AmountTransform.SIGNED)),
+        )
+
+    def test_explicit_transforms_resolve_to_index_and_operation_pairs(self):
+        config = self.make_config(
+            amount=[2, 3], amount_transform=["reversed", "signed"]
+        )
+        self.assertEqual(
+            config.amount_columns,
+            ((2, AmountTransform.REVERSED), (3, AmountTransform.SIGNED)),
+        )
+
+    def test_transform_operations(self):
+        for value in (Decimal(5), Decimal(-5), Decimal(0)):
+            with self.subTest(value=value):
+                self.assertEqual(AmountTransform.SIGNED.apply(value), value)
+                self.assertEqual(AmountTransform.REVERSED.apply(value), -value)
+                self.assertEqual(
+                    AmountTransform.LEGACY_DEBIT.apply(value), -abs(value)
+                )
+
+    def test_default_is_saved_as_an_independent_empty_array(self):
+        config = self.make_config(amount=[2])
+        other = self.make_config(amount=[3])
+        config.amount_transform.append("signed")
+        self.assertEqual(other.amount_transform, [])
+        other.full_clean()
+        other.save()
+        other.refresh_from_db()
+        self.assertEqual(other.amount_transform, [])
+
+    def test_database_rejects_invalid_array_configurations(self):
+        config = self.make_config(amount=[2, 3])
+        config.save()
+        cases = (
+            ({"amount": []}, "parserconfig_amount_count"),
+            ({"amount": [0, 1, 2]}, "parserconfig_amount_count"),
+            (
+                {"amount_transform": ["signed"]},
+                "parserconfig_transform_count",
+            ),
+            (
+                {"amount_transform": ["signed", "absolute"]},
+                "parserconfig_transform_choices",
+            ),
+        )
+        for values, constraint in cases:
+            with self.subTest(values=values):
+                with transaction.atomic():
+                    with self.assertRaisesMessage(IntegrityError, constraint):
+                        ParserConfig.objects.filter(pk=config.pk).update(
+                            **values
+                        )
 
 
 class BookTestCase(BaseTestCase):
