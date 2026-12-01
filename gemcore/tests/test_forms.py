@@ -3,7 +3,8 @@ import re
 from datetime import date
 
 from django import forms
-from django.test import SimpleTestCase
+from django.contrib import admin
+from django.test import RequestFactory, SimpleTestCase
 
 from gemcore import forms as gemcore_forms
 from gemcore.constants import TAGS
@@ -14,7 +15,90 @@ from gemcore.forms import (
     ISODateField,
     ISODateInput,
 )
+from gemcore.models import ParserConfig
 from gemcore.tests.helpers import BaseTestCase, ElementCollector
+
+
+class ParserConfigAdminFormTestCase(BaseTestCase):
+    def setUp(self):
+        super().setUp()
+        request = RequestFactory().get("/admin/gemcore/parserconfig/add/")
+        request.user = self.factory.make_user(is_staff=True, is_superuser=True)
+        self.form_class = admin.site.get_model_admin(ParserConfig).get_form(
+            request
+        )
+        self.data = {
+            "name": "Card parser",
+            "country": "UY",
+            "delimiter": ",",
+            "date_format": "%d/%m/%Y",
+            "decimal_point": ",",
+            "thousands_sep": ".",
+            "ignore_rows": "6",
+            "when": "0",
+            "what": "2",
+            "amount": "4",
+            "amount_transform": "reversed",
+            "notes": "1",
+            "defer_processing": "",
+        }
+
+    def test_add_form_accepts_reversed_amount(self):
+        form = self.form_class(data=self.data)
+        self.assertIs(form.is_valid(), True, form.errors)
+        config = form.save()
+        config.refresh_from_db()
+        self.assertEqual(config.amount, [4])
+        self.assertEqual(config.amount_transform, ["reversed"])
+
+    def test_blank_transforms_preserve_original_behavior(self):
+        self.data.update(amount="4,5", amount_transform="")
+        form = self.form_class(data=self.data)
+        self.assertIs(form.is_valid(), True, form.errors)
+        config = form.save()
+        config.refresh_from_db()
+        self.assertEqual(config.amount, [4, 5])
+        self.assertEqual(config.amount_transform, [])
+
+    def test_change_form_can_enable_and_clear_explicit_transforms(self):
+        config = self.factory.make_parser_config(
+            country="UY", when=[0], what=[2], amount=[4]
+        )
+        self.data["name"] = config.name
+        for transforms, expected in (("reversed", ["reversed"]), ("", [])):
+            with self.subTest(transforms=transforms):
+                self.data["amount_transform"] = transforms
+                form = self.form_class(data=self.data, instance=config)
+                self.assertIs(form.is_valid(), True, form.errors)
+                form.save()
+                config.refresh_from_db()
+                self.assertEqual(config.amount_transform, expected)
+
+    def test_form_rejects_mismatched_or_unknown_transforms(self):
+        for transforms in (
+            "signed,reversed",
+            "absolute",
+            "unknown",
+        ):
+            with self.subTest(transforms=transforms):
+                self.data["amount_transform"] = transforms
+                form = self.form_class(data=self.data)
+                self.assertIs(form.is_valid(), False)
+                self.assertEqual(set(form.errors), {"amount_transform"})
+
+    def test_form_accepts_legacy_debit_transform(self):
+        self.data["amount_transform"] = "legacy_debit"
+        form = self.form_class(data=self.data)
+        self.assertIs(form.is_valid(), True, form.errors)
+        config = form.save()
+        config.refresh_from_db()
+        self.assertEqual(config.amount_transform, ["legacy_debit"])
+
+    def test_form_requires_amount_indexes(self):
+        self.data.update(amount="", amount_transform="")
+        form = self.form_class(data=self.data)
+        self.assertIs(form.is_valid(), False)
+        self.assertEqual(set(form.errors), {"amount"})
 
 
 class ISODateInputTestCase(SimpleTestCase):

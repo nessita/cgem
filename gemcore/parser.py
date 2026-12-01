@@ -30,7 +30,7 @@ class CSVParser(object):
         self.account = account
         self.config = self.account.parser_config
 
-    def _parse_amount(self, row, i):
+    def read_amount(self, row, i):
         result = "0"
         value = row[i]
         if value:
@@ -42,24 +42,24 @@ class CSVParser(object):
         try:
             result = Decimal(result)
         except Exception:
-            assert False, (
-                "Can not convert %r to Decimal (got it from row %s, index %s)"
+            raise RuntimeError(
+                "Can not convert %r to Decimal (got it from row %s, i %s)"
                 % (result, row, i)
             )
 
         return result
 
     def find_amount(self, row):
-        if len(self.config.amount) == 1:
-            result = self._parse_amount(row, self.config.amount[0])
-        else:
-            assert len(self.config.amount) == 2, (
-                "Config amount can not be bigger than 2 elements (got %r)."
-                % self.config.amount
+        values = []
+        for i, transform in self.config.amount_columns:
+            value = transform.apply(self.read_amount(row, i))
+            if value != 0:
+                values.append(value)
+        if len(values) > 1:
+            raise ValueError(
+                "More than one amount column has a nonzero value."
             )
-            expense = self._parse_amount(row, self.config.amount[0])
-            income = self._parse_amount(row, self.config.amount[1])
-            result = income - abs(expense)
+        result = values[0] if values else Decimal(0)
         return result
 
     def _concat_columns(self, row, indexes, extra=None):
@@ -97,6 +97,9 @@ class CSVParser(object):
     def make_data(self, row, user, unprocessed=None):
         assert row, "The given row %r is empty" % row
         amount = self.find_amount(row)
+        if not amount:
+            return None
+
         what = self.find_what(row)
 
         data = dict(
@@ -157,19 +160,18 @@ class CSVParser(object):
         # A later import must see tag regex edits on an unprefetched account.
         self._entry_account = copy(self.account).prefetch_tagregexes()
         self.name = getattr(fileobj, "name", "stream with no name")
-        result = dict(entries=[], errors=[])
+        result = dict(entries=[], errors=[], ignored=[])
 
         delimiter = codecs.decode(self.config.delimiter, "unicode_escape")
         reader = csv.reader(fileobj, delimiter=delimiter)
-        ignored = 0
         unprocessed = None
         for row in reader:
             # ignore initial rows
-            if ignored < self.config.ignore_rows:
+            if (ignored := len(result["ignored"])) < self.config.ignore_rows:
                 logger.info(
                     "CSVParser.parse ignoring row %i: %r", ignored, row
                 )
-                ignored += 1
+                result["ignored"].append(row)
                 continue
 
             if not row or not any(row):
@@ -189,8 +191,9 @@ class CSVParser(object):
                 self.add_error(result, e, row)
                 continue
 
-            if not data:
-                return None
+            if data is None:
+                result["ignored"].append(row)
+                continue
 
             unprocessed = None
             try:
@@ -200,5 +203,14 @@ class CSVParser(object):
             else:
                 assert entry is not None, "Entry should not be None"
                 result["entries"].append(entry)
+
+        if unprocessed is not None:
+            self.add_error(
+                result,
+                ValueError(
+                    "Deferred movement has no following nonzero movement."
+                ),
+                unprocessed,
+            )
 
         return result

@@ -30,7 +30,9 @@ class CSVParserTestCase(BaseTestCase):
 
         return result, rows
 
-    def assert_result(self, result, errors, entries, all_entries=None):
+    def assert_result(
+        self, result, errors, entries, all_entries=None, ignored=0
+    ):
         self.assertEqual(
             len(result["errors"]),
             errors,
@@ -38,6 +40,7 @@ class CSVParserTestCase(BaseTestCase):
             % (errors, len(result["errors"]), result["errors"]),
         )
         self.assertEqual(len(result["entries"]), entries)
+        self.assertEqual(len(result["ignored"]), ignored)
         if all_entries is None:
             all_entries = entries
         self.assertEqual(Entry.objects.all().count(), all_entries)
@@ -45,6 +48,381 @@ class CSVParserTestCase(BaseTestCase):
     def assert_entry_correct(self, **kwargs):
         entries = Entry.objects.filter(**kwargs)
         self.assertEqual(entries.count(), 1)
+
+    def test_zero_amount_rows_are_ignored_and_import_continues(self):
+        account = self.make_account_with_parser(
+            when=[0], what=[1], amount=[2], country="UY", ignore_rows=1
+        )
+        result, _ = self.do_parse(
+            account,
+            StringIO(
+                "Date,Description,Amount\n"
+                "\n"
+                "invalid-date,,0\n"
+                "2026-11-25,Purchase,-12.50\n"
+                "2026-11-26,Empty amount,\n"
+                "2026-11-27,Refund,5.00\n"
+                "2026-11-28,Negative zero,-0.00\n"
+            ),
+        )
+        self.assert_result(result, errors=0, entries=2, ignored=4)
+        self.assertEqual(
+            result["ignored"],
+            [
+                ["Date", "Description", "Amount"],
+                ["invalid-date", "", "0"],
+                ["2026-11-26", "Empty amount", ""],
+                ["2026-11-28", "Negative zero", "-0.00"],
+            ],
+        )
+        purchase, refund = result["entries"]
+        self.assertEqual(purchase.amount, Decimal("12.50"))
+        self.assertIs(purchase.is_income, False)
+        self.assertEqual(refund.amount, Decimal("5.00"))
+        self.assertIs(refund.is_income, True)
+
+    def test_zero_amount_dry_run_is_reported_as_ignored(self):
+        account = self.make_account_with_parser(
+            when=[0], what=[1], amount=[2], country="UY"
+        )
+        user = account.users.get()
+        book = self.factory.make_book(users=[user])
+        result = CSVParser(account).parse(
+            StringIO("2026-11-25,Zero movement,0\n"),
+            book=book,
+            user=user,
+            dry_run=True,
+        )
+        self.assert_result(result, errors=0, entries=0, ignored=1)
+
+    def test_zero_amount_does_not_discard_deferred_movement(self):
+        account = self.make_account_with_parser(
+            when=[0],
+            what=[1],
+            amount=[2],
+            country="UY",
+            defer_processing=["Fee"],
+        )
+        result, _ = self.do_parse(
+            account,
+            StringIO(
+                "2026-11-25,Fee,-0.50\n"
+                "2026-11-25,Other currency,0\n"
+                "2026-11-25,Purchase,-12.50\n"
+            ),
+        )
+        self.assert_result(result, errors=0, entries=1, ignored=1)
+        self.assertEqual(result["entries"][0].amount, Decimal("13.00"))
+
+    def test_unmatched_deferred_movement_is_reported_at_end_of_file(self):
+        account = self.make_account_with_parser(
+            when=[0],
+            what=[1],
+            amount=[2],
+            country="UY",
+            defer_processing=["Fee"],
+        )
+        user = account.users.get()
+        book = self.factory.make_book(users=[user])
+        for dry_run in (False, True):
+            for trailing_zero in (False, True):
+                with self.subTest(
+                    dry_run=dry_run, trailing_zero=trailing_zero
+                ):
+                    content = "2026-11-25,Fee,-0.50\n"
+                    if trailing_zero:
+                        content += "2026-11-25,Other currency,0\n"
+                    result = CSVParser(account).parse(
+                        StringIO(content),
+                        book=book,
+                        user=user,
+                        dry_run=dry_run,
+                    )
+                    self.assert_result(
+                        result,
+                        errors=1,
+                        entries=0,
+                        ignored=int(trailing_zero),
+                    )
+                    error = result["errors"][0]
+                    self.assertEqual(error["exception"], "ValueError")
+                    self.assertIn("no following nonzero", error["message"])
+                    self.assertEqual(error["data"]["what"], "Fee")
+                    self.assertEqual(error["data"]["amount"], Decimal("0.50"))
+
+    def test_currency_specific_import_ignores_other_currency_rows(self):
+        content = (
+            "2026-11-25,UYU purchase,100,0\n"
+            "2026-11-26,USD purchase,0,5\n"
+            "2026-11-27,UYU refund,-20,0\n"
+            "2026-11-28,Zero movement,0,0\n"
+        )
+        user = self.factory.make_user()
+        book = self.factory.make_book(users=[user])
+        cases = (("UYU", 2, 2, 2), ("USD", 3, 1, 3))
+        for currency, index, entries, ignored in cases:
+            with self.subTest(currency=currency):
+                config = self.factory.make_parser_config(
+                    when=[0],
+                    what=[1],
+                    amount=[index],
+                    country="UY",
+                    amount_transform=["reversed"],
+                )
+                account = self.factory.make_account(
+                    users=[user], currency=currency, parser_config=config
+                )
+                result = CSVParser(account).parse(
+                    StringIO(content), book=book, user=user
+                )
+                self.assertEqual(len(result["entries"]), entries)
+                self.assertEqual(result["errors"], [])
+                self.assertEqual(len(result["ignored"]), ignored)
+                self.assertIs(
+                    account.entry_set.filter(amount=0).exists(), False
+                )
+        self.assertEqual(Entry.objects.count(), 3)
+
+    def test_single_amount_column_keeps_sign_convention_by_default(self):
+        account = self.make_account_with_parser(
+            when=[0], what=[1], amount=[2], country="UY"
+        )
+        result, _ = self.do_parse(
+            account,
+            StringIO(
+                "2026-11-25,Incoming transfer,1454.00\n"
+                "2026-11-26,Purchase,-225.72\n"
+            ),
+        )
+        self.assert_result(result, errors=0, entries=2)
+        incoming, purchase = result["entries"]
+        self.assertEqual(incoming.amount, Decimal("1454.00"))
+        self.assertIs(incoming.is_income, True)
+        self.assertEqual(purchase.amount, Decimal("225.72"))
+        self.assertIs(purchase.is_income, False)
+
+    def test_reversed_amount_imports_charges_and_refunds(self):
+        account = self.make_account_with_parser(
+            when=[0],
+            what=[1],
+            amount=[2],
+            amount_transform=["reversed"],
+            country="UY",
+            date_format="%d/%m/%Y",
+            decimal_point=",",
+            thousands_sep=".",
+            ignore_rows=1,
+        )
+        result, _ = self.do_parse(
+            account,
+            StringIO(
+                "Fecha,Descripcion,Importe\n"
+                '25/11/2026,Purchase,"1.454,00"\n'
+                '18/11/2026,Refund,"-225,72"\n'
+            ),
+        )
+        self.assert_result(result, errors=0, entries=2, ignored=1)
+        purchase, refund = result["entries"]
+        self.assertEqual(purchase.when, date(2026, 11, 25))
+        self.assertEqual(purchase.amount, Decimal("1454.00"))
+        self.assertIs(purchase.is_income, False)
+        self.assertEqual(refund.when, date(2026, 11, 18))
+        self.assertEqual(refund.amount, Decimal("225.72"))
+        self.assertIs(refund.is_income, True)
+
+    def test_legacy_two_columns_accept_positive_and_negative_debits(self):
+        account = self.make_account_with_parser(
+            when=[0],
+            what=[1],
+            amount=[2, 3],
+            country="UY",
+        )
+        result, _ = self.do_parse(
+            account,
+            StringIO(
+                "2026-11-25,Positive debit,12.50,\n"
+                "2026-11-26,Negative debit,-12.50,\n"
+                "2026-11-27,Incoming transfer,,5.00\n"
+            ),
+        )
+        self.assert_result(result, errors=0, entries=3)
+        positive_debit, negative_debit, incoming = result["entries"]
+        for debit in (positive_debit, negative_debit):
+            self.assertEqual(debit.amount, Decimal("12.50"))
+            self.assertIs(debit.is_income, False)
+        self.assertEqual(incoming.amount, Decimal("5.00"))
+        self.assertIs(incoming.is_income, True)
+
+    def test_signed_transform_preserves_incoming_and_outgoing_values(self):
+        account = self.make_account_with_parser(
+            when=[0],
+            what=[1],
+            amount=[2],
+            amount_transform=["signed"],
+            country="UY",
+        )
+        result, _ = self.do_parse(
+            account,
+            StringIO(
+                "2026-11-25,Incoming transfer,1454.00\n"
+                "2026-11-26,Purchase,-225.72\n"
+            ),
+        )
+        self.assert_result(result, errors=0, entries=2)
+        incoming, purchase = result["entries"]
+        self.assertEqual(incoming.amount, Decimal("1454.00"))
+        self.assertIs(incoming.is_income, True)
+        self.assertEqual(purchase.amount, Decimal("225.72"))
+        self.assertIs(purchase.is_income, False)
+
+    def test_explicit_columns_preserve_reversal_signs(self):
+        account = self.make_account_with_parser(
+            when=[0],
+            what=[1],
+            amount=[2, 3],
+            amount_transform=["reversed", "signed"],
+            country="UY",
+        )
+        result, _ = self.do_parse(
+            account,
+            StringIO(
+                "2026-11-25,Debit,12.50,\n"
+                "2026-11-26,Debit reversal,-12.50,\n"
+                "2026-11-27,Credit reversal,,-5.00\n"
+            ),
+        )
+        self.assert_result(result, errors=0, entries=3)
+        debit, debit_reversal, credit_reversal = result["entries"]
+        self.assertEqual(debit.amount, Decimal("12.50"))
+        self.assertIs(debit.is_income, False)
+        self.assertEqual(debit_reversal.amount, Decimal("12.50"))
+        self.assertIs(debit_reversal.is_income, True)
+        self.assertEqual(credit_reversal.amount, Decimal("5.00"))
+        self.assertIs(credit_reversal.is_income, False)
+
+    def test_explicit_columns_with_existing_signed_debits(self):
+        account = self.make_account_with_parser(
+            when=[0],
+            what=[1],
+            amount=[2, 3],
+            amount_transform=["signed", "signed"],
+            country="UY",
+        )
+        result, _ = self.do_parse(
+            account,
+            StringIO("2026-11-25,Debit,-12.50,\n" "2026-11-26,Credit,,5.00\n"),
+        )
+        self.assert_result(result, errors=0, entries=2)
+        self.assertIs(result["entries"][0].is_income, False)
+        self.assertIs(result["entries"][1].is_income, True)
+
+    def test_multiple_nonzero_columns_are_errors_for_any_transform(self):
+        cases = ([], ["reversed", "signed"], ["signed", "signed"])
+        for count, transforms in enumerate(cases, start=1):
+            with self.subTest(transforms=transforms):
+                account = self.make_account_with_parser(
+                    when=[0],
+                    what=[1],
+                    amount=[2, 3],
+                    amount_transform=transforms,
+                    country="UY",
+                )
+                result, _ = self.do_parse(
+                    account,
+                    StringIO(
+                        "2026-11-25,Ambiguous movement,12.50,12.50\n"
+                        "2026-11-26,Opposite amounts,-12.50,12.50\n"
+                        "2026-11-27,Valid credit,,5.00\n"
+                    ),
+                )
+                self.assert_result(
+                    result, errors=2, entries=1, all_entries=count
+                )
+                for error in result["errors"]:
+                    self.assertEqual(error["exception"], "ValueError")
+                    self.assertIn("nonzero", error["message"])
+                self.assertEqual(result["entries"][0].amount, Decimal("5.00"))
+
+    def test_default_two_columns_keep_original_sign_transformations(self):
+        account = self.make_account_with_parser(
+            when=[0], what=[1], amount=[2, 3], country="UY"
+        )
+        parser = CSVParser(account)
+        cases = (
+            (["", "", "-12.50", ""], "-12.50"),
+            (["", "", "12.50", ""], "-12.50"),
+            (["", "", "", "5.00"], "5.00"),
+            (["", "", "", "-5.00"], "-5.00"),
+            (["", "", "", ""], "0"),
+        )
+        for row, expected in cases:
+            with self.subTest(row=row):
+                self.assertEqual(parser.find_amount(row), Decimal(expected))
+
+    def test_explicit_columns_accept_zero_and_empty_alternatives(self):
+        account = self.make_account_with_parser(
+            when=[0],
+            what=[1],
+            amount=[2, 3],
+            amount_transform=["reversed", "signed"],
+            country="UY",
+        )
+        parser = CSVParser(account)
+        cases = (
+            (["", "", "0", "5.00"], "5.00"),
+            (["", "", "12.50", "0.00"], "-12.50"),
+            (["", "", "0", ""], "0"),
+        )
+        for row, expected in cases:
+            with self.subTest(row=row):
+                self.assertEqual(parser.find_amount(row), Decimal(expected))
+
+    def test_reversed_amount_dry_run_does_not_save_entries(self):
+        account = self.make_account_with_parser(
+            when=[0],
+            what=[1],
+            amount=[2],
+            amount_transform=["reversed"],
+            country="UY",
+        )
+        user = account.users.get()
+        book = self.factory.make_book(users=[user])
+        result = CSVParser(account).parse(
+            StringIO("2026-11-25,Purchase,1454.00\n"),
+            book=book,
+            user=user,
+            dry_run=True,
+        )
+        self.assert_result(result, errors=0, entries=1, all_entries=0)
+        self.assertEqual(result["entries"][0]["amount"], Decimal("1454.00"))
+        self.assertIs(result["entries"][0]["is_income"], False)
+
+    def test_reversed_amount_transfer_creates_opposite_account_movement(self):
+        account = self.make_account_with_parser(
+            when=[0],
+            what=[1],
+            amount=[2],
+            amount_transform=["reversed"],
+            country="UY",
+        )
+        user = account.users.get()
+        target = self.factory.make_account(users=[user])
+        account.tagregex_set.create(
+            regex="^Card payment$",
+            tag=settings.ENTRY_TAGS["transfer"],
+            transfer=target,
+        )
+        result, _ = self.do_parse(
+            account, StringIO("2026-11-30,Card payment,-1500.00\n")
+        )
+        self.assert_result(result, errors=0, entries=1, all_entries=2)
+        payment = result["entries"][0]
+        self.assertIs(payment.is_income, True)
+        self.assertEqual(payment.amount, Decimal("1500.00"))
+        counterpart = target.entry_set.get()
+        self.assertIs(counterpart.is_income, False)
+        self.assertEqual(counterpart.amount, payment.amount)
+        self.assertEqual(counterpart.tags, [settings.ENTRY_TAGS["transfer"]])
 
     def test_duplicated_entry(self):
         account = self.make_account_with_parser(
@@ -362,7 +740,7 @@ class CSVParserTestCase(BaseTestCase):
         fname = self.data_file("bank1.csv")
         with open(fname) as f:
             result, rows = self.do_parse(account, f)
-        self.assert_result(result, errors=0, entries=225)
+        self.assert_result(result, errors=0, entries=224, ignored=2)
 
         # drop first row, header
         rows = rows[1:]
@@ -373,6 +751,8 @@ class CSVParserTestCase(BaseTestCase):
             when = datetime.strptime(row[0], account.parser_config.date_format)
             what = row[1].strip()
             amount = Decimal(row[2])
+            if amount == 0:
+                continue
             is_income = amount > 0
             self.assert_entry_correct(
                 account=account,
@@ -401,7 +781,7 @@ class CSVParserTestCase(BaseTestCase):
         fname = self.data_file("bank2.csv")
         with open(fname) as f:
             result, rows = self.do_parse(account, f)
-        self.assert_result(result, errors=0, entries=78)
+        self.assert_result(result, errors=0, entries=78, ignored=1)
 
         # drop first row, header
         rows = rows[1:]
@@ -437,7 +817,7 @@ class CSVParserTestCase(BaseTestCase):
         fname = self.data_file("bank3.csv")
         with open(fname) as f:
             result, rows = self.do_parse(account, f)
-        self.assert_result(result, errors=0, entries=21)
+        self.assert_result(result, errors=0, entries=21, ignored=6)
 
         # drop dummy rows
         rows = rows[6:]

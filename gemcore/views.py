@@ -892,6 +892,9 @@ def load_from_file(request, book_slug):
                     % (csv_file.name, errors),
                 )
 
+            if ignored := len(result["ignored"]):
+                messages.info(request, f"Rows ignored: {ignored}.")
+
             if errors:
                 for error in result["errors"]:
                     e = error["exception"]
