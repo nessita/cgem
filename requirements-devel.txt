@@ -12,7 +12,7 @@ click==8.5.1
     # via
     #   black
     #   pip-tools
-coverage==7.17.5
+coverage==7.18.0
     # via -r requirements-devel.in
 flake8==7.5.0
     # via -r requirements-devel.in
@@ -33,7 +33,7 @@ pathspec==1.1.1
     # via black
 pip-tools==7.7.0
     # via -r requirements-devel.in
-platformdirs==4.14.8
+platformdirs==4.14.9
     # via black
 pycodestyle==2.15.0
     # via flake8
