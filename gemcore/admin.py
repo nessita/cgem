@@ -105,10 +105,7 @@ class ParserConfigAdmin(admin.ModelAdmin):
     )
 
     def separators(self, instance):
-        return "100%s000%s00" % (
-            instance.decimal_point,
-            instance.thousands_sep,
-        )
+        return f"100{instance.thousands_sep}000{instance.decimal_point}00"
 
 
 class TagRegexAdmin(admin.ModelAdmin):
