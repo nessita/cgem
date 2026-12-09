@@ -849,17 +849,6 @@ def load_from_file(request, book_slug):
             book=book, data=request.POST, files=request.FILES
         )
         if form.is_valid():
-            uploaded_file = form.cleaned_data.get("csv_file")
-            if uploaded_file:
-                csv_content = uploaded_file.file.read()
-                encoding = chardet.detect(csv_content)["encoding"]
-                csv_file = StringIO(csv_content.decode(encoding))
-                csv_file.name = uploaded_file.name
-            else:
-                csv_content = form.cleaned_data.get("csv_content")
-                csv_file = StringIO(csv_content)
-                csv_file.name = ""
-
             account = form.cleaned_data["account"]
             if account.parser_config is None:
                 messages.error(
@@ -868,42 +857,53 @@ def load_from_file(request, book_slug):
                 )
                 return HttpResponseRedirect(".")
 
-            result = CSVParser(account).parse(
-                csv_file, book=book, user=request.user
-            )
-            success = len(result["entries"])
-            errors = len(result["errors"])
-            if not errors:
-                messages.success(
-                    request,
-                    "File %s successfully parsed (%s entries added)."
-                    % (csv_file.name, success),
+            results = []
+            uploaded_files = form.cleaned_data["csv_file"]
+            for uploaded_file in uploaded_files or [None]:
+                result = {
+                    "name": (
+                        uploaded_file.name if uploaded_file else "Pasted CSV"
+                    ),
+                    "imported": 0,
+                    "ignored": 0,
+                    "errors": [],
+                }
+                results.append(result)
+                if uploaded_file:
+                    try:
+                        csv_content = uploaded_file.read()
+                        encoding = chardet.detect(csv_content)["encoding"]
+                        csv_file = StringIO(
+                            csv_content.decode(encoding or "utf-8")
+                        )
+                    except (UnicodeError, LookupError) as error:
+                        result["errors"].append(
+                            {
+                                "exception": type(error).__name__,
+                                "message": f"Could not decode file: {error}",
+                                "data": None,
+                            }
+                        )
+                        continue
+                    csv_file.name = uploaded_file.name
+                else:
+                    csv_content = form.cleaned_data.get("csv_content")
+                    csv_file = StringIO(csv_content)
+                    csv_file.name = ""
+
+                parsed = CSVParser(account).parse(
+                    csv_file, book=book, user=request.user
                 )
-            elif success:
-                messages.warning(
-                    request,
-                    "File %s partially parsed (%s successes, %s errors)."
-                    % (csv_file.name, success, errors),
-                )
-            else:
-                messages.error(
-                    request,
-                    "File %s could not be parsed (%s errors)."
-                    % (csv_file.name, errors),
+                result.update(
+                    imported=len(parsed["entries"]),
+                    ignored=len(parsed["ignored"]),
+                    errors=parsed["errors"],
                 )
 
-            if ignored := len(result["ignored"]):
-                messages.info(request, f"Rows ignored: {ignored}.")
-
-            if errors:
-                for error in result["errors"]:
-                    e = error["exception"]
-                    msg = error["message"]
-                    data = error["data"]
-                    messages.error(request, "%s\n\n%s\n%r" % (e, msg, data))
-
-            return HttpResponseRedirect(
-                reverse("entries", kwargs=dict(book_slug=book_slug))
+            return render(
+                request,
+                "gemcore/load-results.html",
+                {"book": book, "account": account, "results": results},
             )
     else:
         form = CSVExpenseForm(book=book)

@@ -165,7 +165,15 @@ class CSVParser(object):
         delimiter = codecs.decode(self.config.delimiter, "unicode_escape")
         reader = csv.reader(fileobj, delimiter=delimiter)
         unprocessed = None
-        for row in reader:
+        while True:
+            try:
+                row = next(reader)
+            except StopIteration:
+                break
+            except csv.Error as error:
+                self.add_error(result, error, {"line": reader.line_num})
+                break
+
             # ignore initial rows
             if (ignored := len(result["ignored"])) < self.config.ignore_rows:
                 logger.info(

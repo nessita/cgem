@@ -4,6 +4,8 @@ from datetime import date
 
 from django import forms
 from django.contrib import admin
+from django.core.exceptions import ValidationError
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import RequestFactory, SimpleTestCase
 
 from gemcore import forms as gemcore_forms
@@ -14,9 +16,41 @@ from gemcore.forms import (
     EntryMergeForm,
     ISODateField,
     ISODateInput,
+    MultipleFileField,
 )
 from gemcore.models import ParserConfig
 from gemcore.tests.helpers import BaseTestCase, ElementCollector
+
+
+class MultipleFileFieldTestCase(SimpleTestCase):
+    def test_single_file_is_returned_as_a_list(self):
+        file = SimpleUploadedFile("entries.csv", b"data")
+        self.assertEqual(MultipleFileField().clean(file), [file])
+
+    def test_every_selected_file_is_validated(self):
+        valid = SimpleUploadedFile("valid.csv", b"data")
+        empty = SimpleUploadedFile("empty.csv", b"")
+        for files in ([valid, empty], [empty, valid]):
+            with self.subTest(files=[file.name for file in files]):
+                with self.assertRaisesMessage(
+                    ValidationError, "The submitted file is empty."
+                ):
+                    MultipleFileField().clean(files)
+
+    def test_optional_field_without_uploads_returns_empty_list(self):
+        for value in (None, []):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    MultipleFileField(required=False).clean(value), []
+                )
+
+    def test_required_field_rejects_missing_uploads(self):
+        for value in (None, []):
+            with self.subTest(value=value):
+                with self.assertRaisesMessage(
+                    ValidationError, "This field is required."
+                ):
+                    MultipleFileField().clean(value)
 
 
 class ParserConfigAdminFormTestCase(BaseTestCase):
