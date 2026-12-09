@@ -41,6 +41,11 @@ urlpatterns = [
         name="remove-entry",
     ),
     path(
+        "<slug:book_slug>/entry/retag/",
+        gemcore.views.entry_retag,
+        name="retag-entries",
+    ),
+    path(
         "<slug:book_slug>/entry/merge/",
         gemcore.views.entry_merge,
         name="merge-entry",

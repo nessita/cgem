@@ -2720,7 +2720,11 @@ class BookPagesTestCase(BaseTestCase):
                     for tag, attrs in elements
                     if tag == "button" and "name" in attrs
                 }
-                for action in ("calculate-balance", "remove-selected"):
+                for action in (
+                    "calculate-balance",
+                    "remove-selected",
+                    "retag-selected",
+                ):
                     self.assertEqual(
                         "disabled" in buttons[action], expected_count == 0
                     )

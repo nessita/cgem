@@ -710,6 +710,41 @@ class Entry(models.Model):
     def money(self):
         return self.amount if self.is_income else -self.amount
 
+    def preview_tag_regexes(self, *, available_asset_ids=None):
+        account = self.account.prefetch_tagregexes()
+        values = None
+        if any(account.matching_tag_regexes(self.what)):
+            values, transfer = account.resolve_entry_tagregexes(
+                {"what": self.what}
+            )
+            if transfer is not None:
+                raise ValidationError(
+                    "Matching tag regexes specify a transfer account; "
+                    "this entry will be skipped without changes.",
+                    code="transfer",
+                )
+            self._meta.get_field("tags").base_field.clean(
+                values["tags"][0], self
+            )
+            asset = values["asset"]
+            if asset is not None:
+                if available_asset_ids is None:
+                    available = (
+                        Asset.objects.by_book(self.book_id)
+                        .filter(pk=asset.pk)
+                        .exists()
+                    )
+                else:
+                    available = asset.pk in available_asset_ids
+                if not available:
+                    raise ValidationError(
+                        "The matching asset is not active or available "
+                        "for this book; this entry will be skipped "
+                        "without changes.",
+                        code="asset",
+                    )
+        return values
+
 
 class EntryHistory(models.Model):
     DELETE = "delete"

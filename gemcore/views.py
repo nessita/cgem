@@ -5,9 +5,15 @@ import chardet
 from django.conf import settings
 from django.contrib import messages
 from django.contrib.auth.decorators import login_required
-from django.core.exceptions import BadRequest, ImproperlyConfigured
+from django.core import signing
+from django.core.exceptions import (
+    BadRequest,
+    ImproperlyConfigured,
+    ValidationError,
+)
 from django.core.paginator import Paginator
-from django.db.models import Q
+from django.db import transaction
+from django.db.models import Prefetch, Q
 from django.http import (
     Http404,
     HttpResponseBadRequest,
@@ -47,6 +53,7 @@ from gemcore.planning import (
 ENTRIES_PER_PAGE = 25
 MAX_PAGES = 4
 ENTRY_ORDERING = ("-when", "what", "id")
+RETAG_PREVIEW_SALT = "gemcore.retag-entries"
 COUNTRY_BY_CURRENCY = {
     "ARS": "AR",
     "BRL": "BR",
@@ -57,6 +64,98 @@ COUNTRY_BY_CURRENCY = {
     "USD": "US",
     "UYU": "UY",
 }
+
+
+def preview_retagging(entries, available_asset_ids):
+    changes = []
+    snapshot = []
+    default_tag = settings.ENTRY_TAGS["default"]
+    for entry in entries:
+        tags = entry.tags
+        asset = entry.asset
+        status = "unmatched"
+        error = ""
+        try:
+            values = entry.preview_tag_regexes(
+                available_asset_ids=available_asset_ids
+            )
+        except ValidationError as validation_error:
+            status = (
+                "transfer"
+                if getattr(validation_error, "code", None) == "transfer"
+                else "error"
+            )
+            error = " ".join(validation_error.messages)
+        else:
+            if values is not None:
+                tags = values["tags"]
+                asset = values["asset"]
+                asset_id = asset.pk if asset is not None else None
+                status = (
+                    "changed"
+                    if tags != entry.tags or asset_id != entry.asset_id
+                    else "unchanged"
+                )
+        tag_change = "unchanged"
+        if tags != entry.tags:
+            if entry.tags == [default_tag]:
+                tag_change = "classified"
+            elif tags == [default_tag]:
+                tag_change = "reset"
+            else:
+                tag_change = "replaced"
+        asset_change = "unchanged"
+        asset_id = asset.pk if asset is not None else None
+        if asset_id != entry.asset_id:
+            if asset_id is None:
+                asset_change = "removed"
+            elif entry.asset_id is None:
+                asset_change = "assigned"
+            else:
+                asset_change = "replaced"
+        changes.append(
+            {
+                "entry": entry,
+                "tags": tags,
+                "asset": asset,
+                "status": status,
+                "error": error,
+                "tag_change": tag_change,
+                "asset_change": asset_change,
+                "is_default_tag": entry.tags == [default_tag],
+                "is_upgrade": (
+                    status == "changed"
+                    and tag_change in ("unchanged", "classified")
+                    and asset_change in ("unchanged", "assigned")
+                ),
+                "removes_metadata": (
+                    tag_change == "reset" or asset_change == "removed"
+                ),
+            }
+        )
+        snapshot.append(
+            {
+                "id": entry.pk,
+                "account": entry.account_id,
+                "what": entry.what,
+                "before": entry.tags,
+                "after": tags,
+                "asset_before": entry.asset_id,
+                "asset_after": asset.pk if asset is not None else None,
+                "status": status,
+                "error": error,
+            }
+        )
+    return {
+        "changes": changes,
+        "snapshot": snapshot,
+        "default_tag": default_tag,
+        "changed_count": sum(c["status"] == "changed" for c in changes),
+        "unchanged_count": sum(c["status"] == "unchanged" for c in changes),
+        "unmatched_count": sum(c["status"] == "unmatched" for c in changes),
+        "error_count": sum(c["status"] == "error" for c in changes),
+        "transfer_count": sum(c["status"] == "transfer" for c in changes),
+    }
 
 
 def _planning_trend(months):
@@ -453,7 +552,10 @@ def entries(request, book_slug):
         here = request.get_full_path()
         error = None
 
-        ids = [int(i) for i in request.POST.getlist("entry")]
+        try:
+            ids = [int(i) for i in request.POST.getlist("entry")]
+        except ValueError:
+            return HttpResponseBadRequest("Invalid entry selection.")
         if len(ids) == 0:
             error = "Invalid request, no entries selected."
 
@@ -586,6 +688,30 @@ def entries(request, book_slug):
             context["merge_dry_run"] = merge_dry_run
             context["form"] = EntryMergeForm(initial=dict(when=when))
 
+        elif "retag-selected" in request.POST:
+            template = "gemcore/retag-entries.html"
+            context.update(
+                preview_retagging(
+                    entries.order_by("pk").prefetch_related(
+                        "asset",
+                        Prefetch(
+                            "account",
+                            queryset=Account.objects.prefetch_tagregexes(),
+                        ),
+                    ),
+                    set(assets.values_list("pk", flat=True)),
+                )
+            )
+            context["preview"] = signing.dumps(
+                {
+                    "book": book.pk,
+                    "user": request.user.pk,
+                    "entries": context["snapshot"],
+                },
+                salt=RETAG_PREVIEW_SALT,
+                compress=True,
+            )
+
         elif "remove-selected" in request.POST:
             template = "gemcore/remove-entries.html"
 
@@ -660,6 +786,83 @@ def entries(request, book_slug):
     if update_selection:
         return render(request, "gemcore/entries.html#entry_selection", context)
     return render(request, "gemcore/entries.html", context)
+
+
+@require_POST
+@login_required
+def entry_retag(request, book_slug):
+    book = get_object_or_404(Book, slug=book_slug, users=request.user)
+    try:
+        preview = signing.loads(
+            request.POST.get("preview", ""),
+            salt=RETAG_PREVIEW_SALT,
+            max_age=3600,
+        )
+    except signing.BadSignature:
+        return HttpResponseBadRequest(
+            "Invalid or expired retagging preview. Select the entries again."
+        )
+    if preview["book"] != book.pk or preview["user"] != request.user.pk:
+        return HttpResponseBadRequest("Invalid retagging preview.")
+
+    with transaction.atomic():
+        ids = [row["id"] for row in preview["entries"]]
+        entries = list(
+            book.entry_set.filter(pk__in=ids)
+            .order_by("pk")
+            .prefetch_related(
+                "asset",
+                Prefetch(
+                    "account", queryset=Account.objects.prefetch_tagregexes()
+                ),
+            )
+        )
+        if len(entries) != len(ids):
+            return HttpResponseBadRequest(
+                "Selected entries have changed. Select the entries again."
+            )
+        context = preview_retagging(
+            entries,
+            set(Asset.objects.by_book(book).values_list("pk", flat=True)),
+        )
+        if context["snapshot"] == preview["entries"]:
+            changed = []
+            for change in context["changes"]:
+                if change["status"] == "changed":
+                    entry = change["entry"]
+                    entry.tags = change["tags"]
+                    entry.asset = change["asset"]
+                    changed.append(entry)
+            book.entry_set.filter(pk__in=ids).bulk_update(
+                changed, ["tags", "asset"]
+            )
+        else:
+            context.update(
+                book=book,
+                qs=request.GET.urlencode(),
+                preview=signing.dumps(
+                    {
+                        "book": book.pk,
+                        "user": request.user.pk,
+                        "entries": context["snapshot"],
+                    },
+                    salt=RETAG_PREVIEW_SALT,
+                    compress=True,
+                ),
+                preview_changed=True,
+            )
+            return render(request, "gemcore/retag-entries.html", context)
+
+    messages.success(
+        request, f"Applied tag regexes to {len(changed)} entries."
+    )
+    if count := context["transfer_count"]:
+        messages.warning(
+            request, f"Skipped {count} entries with transfer tag regexes."
+        )
+    return HttpResponseRedirect(
+        reverse("entries", args=[book.slug]) + "?" + request.GET.urlencode()
+    )
 
 
 @require_GET

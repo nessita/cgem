@@ -83,6 +83,7 @@
                 <div class="flex flex-row flex-wrap gap-2" aria-label="Selection actions">
                     {% include "components/button.html" with label="Balance selected" name="calculate-balance" variant="secondary" disabled=no_selection hx_post=request.get_full_path hx_trigger="click" hx_target="#entries-balance-inline" hx_sync="#entry-selection:replace" hx_disabled_elt="#entry-selection button:not([disabled])" only %}
                     {% include "components/button.html" with label="Merge" name="merge-selected" variant="secondary" disabled=cannot_merge only %}
+                    {% include "components/button.html" with label="Reapply tag regexes" name="retag-selected" variant="secondary" disabled=no_selection only %}
                 </div>
                 <fieldset class="flex flex-col gap-3"{% if no_selection %} disabled{% endif %}>
                     <legend class="font-medium py-2 text-sm">Change selected entries</legend>
