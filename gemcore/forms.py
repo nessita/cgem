@@ -96,6 +96,21 @@ class ISODateField(forms.DateField):
         super().__init__(**kwargs)
 
 
+class MultipleFileInput(forms.ClearableFileInput):
+    allow_multiple_selected = True
+
+
+class MultipleFileField(forms.FileField):
+    widget = MultipleFileInput
+
+    def clean(self, data, initial=None):
+        if not isinstance(data, (list, tuple)):
+            data = [data]
+        clean_file = super().clean
+        files = [clean_file(item, initial) for item in data or [None]]
+        return [file for file in files if file is not None]
+
+
 class ChooseForm(forms.Form):
     def __init__(
         self, queryset=None, choices=None, *args, label="Choices", **kwargs
@@ -309,7 +324,11 @@ class CSVExpenseForm(forms.Form):
         queryset=Account.objects.none(),
         widget=forms.Select(attrs={"autofocus": "true"}),
     )
-    csv_file = forms.FileField(required=False)
+    csv_file = MultipleFileField(
+        required=False,
+        label="CSV files",
+        help_text="Select one or more files for the selected account.",
+    )
     csv_content = forms.CharField(
         required=False,
         label="CSV content (optional, only used if not file given)",

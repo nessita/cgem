@@ -1,3 +1,4 @@
+import csv
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 from json import loads
@@ -8,6 +9,7 @@ from django.conf import settings
 from django.contrib.auth import SESSION_KEY
 from django.contrib.messages import get_messages
 from django.core.exceptions import ImproperlyConfigured
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.http import HttpResponse, HttpResponseRedirect
 from django.template import engines
 from django.template.response import TemplateResponse
@@ -314,16 +316,258 @@ class HtmxRedirectMiddlewareTestCase(SimpleTestCase):
 
 
 class LoadFromFileViewTestCase(BaseTestCase):
-    def test_headers_and_zero_amount_rows_are_reported_as_ignored(self):
+    def make_import_context(self):
         user = self.factory.make_user()
         book = self.factory.make_book(users=[user])
         config = self.factory.make_parser_config(
             country="UY", when=[0], what=[1], amount=[2], ignore_rows=1
         )
         account = self.factory.make_account(users=[user], parser_config=config)
+        url = reverse("load-from-file", args=[book.slug])
         self.client.force_login(user)
+        return book, account, url
+
+    def test_upload_widget_allows_multiple_files(self):
+        book, account, url = self.make_import_context()
+        response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        elements = ElementCollector(response.content.decode()).elements
+        uploads = [
+            attrs
+            for tag, attrs in elements
+            if tag == "input" and attrs.get("name") == "csv_file"
+        ]
+        self.assertEqual(len(uploads), 1)
+        self.assertIn("multiple", uploads[0])
+
+    def test_files_keep_separate_headers_encodings_and_source_names(self):
+        book, account, url = self.make_import_context()
+        files = [
+            SimpleUploadedFile(
+                "october.csv",
+                (
+                    "Date,Description,Amount\n"
+                    "2026-10-25,Café,-12.50\n"
+                    "2026-10-26,Zero,0\n"
+                ).encode("cp1252"),
+            ),
+            SimpleUploadedFile(
+                "november.csv",
+                (
+                    "Date,Description,Amount\n" "2026-11-25,Comida 日本,-25\n"
+                ).encode("utf-8"),
+            ),
+        ]
         response = self.client.post(
-            reverse("load-from-file", args=[book.slug]),
+            url, {"account": account.pk, "csv_file": files}
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, "gemcore/load-results.html")
+        entries = Entry.objects.filter(account=account).order_by("when")
+        self.assertEqual(
+            list(entries.values_list("what", "amount", "is_income")),
+            [
+                ("Café", Decimal("12.50"), False),
+                ("Comida 日本", Decimal("25"), False),
+            ],
+        )
+        self.assertIn("october.csv", entries[0].notes)
+        self.assertIn("november.csv", entries[1].notes)
+        self.assertEqual(
+            response.context["results"],
+            [
+                {
+                    "name": "october.csv",
+                    "imported": 1,
+                    "ignored": 2,
+                    "errors": [],
+                },
+                {
+                    "name": "november.csv",
+                    "imported": 1,
+                    "ignored": 1,
+                    "errors": [],
+                },
+            ],
+        )
+        self.assertContains(response, "october.csv")
+        self.assertContains(response, "november.csv")
+        self.assertContains(
+            response, "1 imported &middot; 2 ignored &middot; 0 errors"
+        )
+        self.assertEqual(list(get_messages(response.wsgi_request)), [])
+
+    def test_duplicate_in_later_file_is_reported_without_stopping_import(self):
+        book, account, url = self.make_import_context()
+        content = b"Date,Description,Amount\n2026-11-25,Purchase,-12.50\n"
+        response = self.client.post(
+            url,
+            {
+                "account": account.pk,
+                "csv_file": [
+                    SimpleUploadedFile("first.csv", content),
+                    SimpleUploadedFile(
+                        "second.csv",
+                        content + b"2026-11-26,Another purchase,-20\n",
+                    ),
+                ],
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(Entry.objects.filter(account=account).count(), 2)
+        first, second = response.context["results"]
+        self.assertEqual(first["name"], "first.csv")
+        self.assertEqual(first["errors"], [])
+        self.assertEqual(second["name"], "second.csv")
+        self.assertEqual(second["imported"], 1)
+        self.assertEqual(second["ignored"], 1)
+        self.assertEqual(len(second["errors"]), 1)
+        self.assertIn(
+            "There is already an entry for this data.",
+            second["errors"][0]["message"],
+        )
+        self.assertContains(response, "2026-11-25")
+        self.assertContains(response, "Purchase")
+        self.assertContains(response, "Technical details")
+        elements = ElementCollector(response.content.decode()).elements
+        details = [attrs for tag, attrs in elements if tag == "details"]
+        self.assertEqual(len(details), 2)
+        self.assertIn("open", details[0])
+        self.assertNotIn("open", details[1])
+        self.assertEqual(list(get_messages(response.wsgi_request)), [])
+
+    def test_invalid_rows_do_not_prevent_importing_the_next_file(self):
+        book, account, url = self.make_import_context()
+        response = self.client.post(
+            url,
+            {
+                "account": account.pk,
+                "csv_file": [
+                    SimpleUploadedFile(
+                        "invalid.csv",
+                        b"Date,Description,Amount\nnot-a-date,Purchase,-12\n",
+                    ),
+                    SimpleUploadedFile(
+                        "valid.csv",
+                        b"Date,Description,Amount\n2026-11-26,Purchase,-20\n",
+                    ),
+                ],
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        entry = Entry.objects.get(account=account)
+        self.assertEqual(entry.amount, Decimal("20"))
+        self.assertIn("valid.csv", entry.notes)
+        invalid, valid = response.context["results"]
+        self.assertEqual(invalid["name"], "invalid.csv")
+        self.assertEqual(invalid["imported"], 0)
+        self.assertEqual(len(invalid["errors"]), 1)
+        self.assertEqual(valid["name"], "valid.csv")
+        self.assertEqual(valid["imported"], 1)
+        self.assertEqual(valid["errors"], [])
+        self.assertContains(response, "invalid.csv")
+        self.assertContains(response, "valid.csv")
+
+    def test_csv_reader_error_preserves_results_and_next_file_is_imported(
+        self,
+    ):
+        book, account, url = self.make_import_context()
+        oversized = "x" * (csv.field_size_limit() + 1)
+        response = self.client.post(
+            url,
+            {
+                "account": account.pk,
+                "csv_file": [
+                    SimpleUploadedFile(
+                        "broken.csv",
+                        (
+                            "Date,Description,Amount\n"
+                            "2026-11-25,First purchase,-10\n"
+                            f"2026-11-26,{oversized},-20\n"
+                            "2026-11-27,After broken row,-30\n"
+                        ).encode(),
+                    ),
+                    SimpleUploadedFile(
+                        "valid.csv",
+                        b"Date,Description,Amount\n"
+                        b"2026-11-28,Second purchase,-40\n",
+                    ),
+                ],
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            list(
+                Entry.objects.filter(account=account)
+                .order_by("when")
+                .values_list("what", "amount")
+            ),
+            [
+                ("First purchase", Decimal("10")),
+                ("Second purchase", Decimal("40")),
+            ],
+        )
+        broken, valid = response.context["results"]
+        self.assertEqual(broken["name"], "broken.csv")
+        self.assertEqual(broken["imported"], 1)
+        self.assertEqual(broken["ignored"], 1)
+        self.assertEqual(len(broken["errors"]), 1)
+        error = broken["errors"][0]
+        self.assertEqual(error["exception"], "Error")
+        self.assertIn("field larger than field limit", error["message"])
+        self.assertEqual(error["data"], {"line": 3})
+        self.assertEqual(
+            valid,
+            {"name": "valid.csv", "imported": 1, "ignored": 1, "errors": []},
+        )
+        self.assertContains(response, "field larger than field limit")
+
+    def test_empty_selected_file_prevents_any_import(self):
+        book, account, url = self.make_import_context()
+        response = self.client.post(
+            url,
+            {
+                "account": account.pk,
+                "csv_file": [
+                    SimpleUploadedFile(
+                        "valid.csv",
+                        b"Date,Description,Amount\n2026-11-26,Purchase,-20\n",
+                    ),
+                    SimpleUploadedFile("empty.csv", b""),
+                ],
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertFormError(
+            response.context["form"],
+            "csv_file",
+            "The submitted file is empty.",
+        )
+        self.assertIs(Entry.objects.filter(account=account).exists(), False)
+
+    def test_result_names_and_error_data_are_escaped(self):
+        book, account, url = self.make_import_context()
+        response = self.client.post(
+            url,
+            {
+                "account": account.pk,
+                "csv_file": SimpleUploadedFile(
+                    "<script>alert(1)</script>.csv",
+                    b"Date,Description,Amount\n"
+                    b"invalid,<script>alert(2)</script>,-20\n",
+                ),
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertContains(response, "&lt;script&gt;")
+        self.assertNotContains(response, "<script>alert(")
+        self.assertContains(response, reverse("entries", args=[book.slug]))
+        self.assertContains(response, url)
+
+    def test_headers_and_zero_amount_rows_are_reported_as_ignored(self):
+        book, account, url = self.make_import_context()
+        response = self.client.post(
+            url,
             {
                 "account": account.pk,
                 "csv_content": (
@@ -333,18 +577,23 @@ class LoadFromFileViewTestCase(BaseTestCase):
                 ),
             },
         )
-        self.assertRedirects(
-            response,
-            reverse("entries", args=[book.slug]),
-            fetch_redirect_response=False,
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, "gemcore/load-results.html")
+        self.assertEqual(
+            response.context["results"],
+            [
+                {
+                    "name": "Pasted CSV",
+                    "imported": 1,
+                    "ignored": 2,
+                    "errors": [],
+                }
+            ],
         )
-        messages = [
-            str(message) for message in get_messages(response.wsgi_request)
-        ]
-        self.assertIs(
-            any("1 entries added" in message for message in messages), True
+        self.assertContains(response, "Pasted CSV")
+        self.assertContains(
+            response, "1 imported &middot; 2 ignored &middot; 0 errors"
         )
-        self.assertIn("Rows ignored: 2.", messages)
         self.assertEqual(Entry.objects.filter(account=account).count(), 1)
         self.assertIs(Entry.objects.filter(amount=0).exists(), False)
 
