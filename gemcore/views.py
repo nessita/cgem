@@ -1046,6 +1046,8 @@ def entry_merge(request, book_slug):
 @login_required
 def load_from_file(request, book_slug):
     book = get_object_or_404(Book, slug=book_slug, users=request.user)
+    results = []
+    account = None
 
     if request.method == "POST":
         form = CSVExpenseForm(
@@ -1060,7 +1062,6 @@ def load_from_file(request, book_slug):
                 )
                 return HttpResponseRedirect(".")
 
-            results = []
             uploaded_files = form.cleaned_data["csv_file"]
             for uploaded_file in uploaded_files or [None]:
                 result = {
@@ -1103,15 +1104,11 @@ def load_from_file(request, book_slug):
                     errors=parsed["errors"],
                 )
 
-            return render(
-                request,
-                "gemcore/load-results.html",
-                {"book": book, "account": account, "results": results},
-            )
+            form = CSVExpenseForm(book=book, initial={"account": account.pk})
     else:
         form = CSVExpenseForm(book=book)
 
-    context = dict(form=form, book=book)
+    context = dict(form=form, book=book, account=account, results=results)
     return render(request, "gemcore/load.html", context)
 
 
