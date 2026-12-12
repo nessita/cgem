@@ -339,6 +339,50 @@ class LoadFromFileViewTestCase(BaseTestCase):
         ]
         self.assertEqual(len(uploads), 1)
         self.assertIn("multiple", uploads[0])
+        accounts = [
+            attrs
+            for tag, attrs in elements
+            if tag == "select" and attrs.get("name") == "account"
+        ]
+        self.assertEqual(len(accounts), 1)
+        self.assertIn("autofocus", accounts[0])
+
+    def test_pasted_import_results_show_a_fresh_form_after_row_errors(self):
+        book, account, url = self.make_import_context()
+        response = self.client.post(
+            url,
+            {
+                "account": account.pk,
+                "csv_content": (
+                    "Date,Description,Amount\n" "invalid,Purchase,-12\n"
+                ),
+            },
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, "gemcore/load.html")
+        self.assertEqual(len(response.context["results"][0]["errors"]), 1)
+        form = response.context["form"]
+        self.assertIs(form.is_bound, False)
+        self.assertNotIn("autofocus", form.fields["account"].widget.attrs)
+        self.assertEqual(form["account"].value(), account.pk)
+        self.assertIsNone(form["csv_content"].value())
+        self.assertContains(response, 'aria-label="Import results"')
+        self.assertContains(response, 'name="csv_content"')
+        self.assertNotContains(response, "autofocus")
+
+    def test_invalid_submission_keeps_input_without_import_results(self):
+        book, account, url = self.make_import_context()
+        content = "Date,Description,Amount\n2026-11-25,Purchase,-12\n"
+        response = self.client.post(url, {"csv_content": content})
+        self.assertEqual(response.status_code, 200)
+        self.assertTemplateUsed(response, "gemcore/load.html")
+        form = response.context["form"]
+        self.assertIs(form.is_bound, True)
+        self.assertFormError(form, "account", "This field is required.")
+        self.assertEqual(form["csv_content"].value(), content)
+        self.assertEqual(response.context["results"], [])
+        self.assertNotContains(response, 'aria-label="Import results"')
+        self.assertIs(book.entry_set.exists(), False)
 
     def test_files_keep_separate_headers_encodings_and_source_names(self):
         book, account, url = self.make_import_context()
@@ -362,7 +406,7 @@ class LoadFromFileViewTestCase(BaseTestCase):
             url, {"account": account.pk, "csv_file": files}
         )
         self.assertEqual(response.status_code, 200)
-        self.assertTemplateUsed(response, "gemcore/load-results.html")
+        self.assertTemplateUsed(response, "gemcore/load.html")
         entries = Entry.objects.filter(account=account).order_by("when")
         self.assertEqual(
             list(entries.values_list("what", "amount", "is_income")),
@@ -392,6 +436,19 @@ class LoadFromFileViewTestCase(BaseTestCase):
         )
         self.assertContains(response, "october.csv")
         self.assertContains(response, "november.csv")
+        form = response.context["form"]
+        self.assertIs(form.is_bound, False)
+        self.assertNotIn("autofocus", form.fields["account"].widget.attrs)
+        self.assertEqual(form["account"].value(), account.pk)
+        self.assertIsNone(form["csv_file"].value())
+        self.assertIsNone(form["csv_content"].value())
+        self.assertContains(response, 'name="csv_file"')
+        self.assertNotContains(response, "autofocus")
+        content = response.content.decode()
+        self.assertLess(
+            content.index('aria-label="Import results"'),
+            content.index('enctype="multipart/form-data"'),
+        )
         self.assertContains(
             response, "1 imported &middot; 2 ignored &middot; 0 errors"
         )
@@ -578,7 +635,7 @@ class LoadFromFileViewTestCase(BaseTestCase):
             },
         )
         self.assertEqual(response.status_code, 200)
-        self.assertTemplateUsed(response, "gemcore/load-results.html")
+        self.assertTemplateUsed(response, "gemcore/load.html")
         self.assertEqual(
             response.context["results"],
             [

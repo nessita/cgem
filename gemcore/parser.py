@@ -94,7 +94,7 @@ class CSVParser(object):
         )
         return result
 
-    def make_data(self, row, user, unprocessed=None):
+    def make_data(self, row, user, book, unprocessed=None):
         assert row, "The given row %r is empty" % row
         amount = self.find_amount(row)
         if not amount:
@@ -115,7 +115,7 @@ class CSVParser(object):
         if what in self.config.defer_processing:
             raise DataToBeProcessedError(data)
 
-        data, _ = self._entry_account.resolve_entry_tagregexes(data)
+        data, _ = self._entry_account.resolve_entry_tagregexes(data, book=book)
         if data["asset"] is not None:
             data["asset"] = data["asset"].pk
 
@@ -159,6 +159,7 @@ class CSVParser(object):
     def parse(self, fileobj, book, user, dry_run=False):
         # A later import must see tag regex edits on an unprefetched account.
         self._entry_account = copy(self.account).prefetch_tagregexes()
+        book.prefetch_tagregexes(refresh=True)
         self.name = getattr(fileobj, "name", "stream with no name")
         result = dict(entries=[], errors=[], ignored=[])
 
@@ -187,7 +188,7 @@ class CSVParser(object):
 
             try:
                 data = self.make_data(
-                    row=row, user=user, unprocessed=unprocessed
+                    row=row, user=user, book=book, unprocessed=unprocessed
                 )
             except DataToBeProcessedError as e:
                 assert (

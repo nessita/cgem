@@ -39,7 +39,7 @@ def _save_entry(book, data, dry_run):
 
 @transaction.atomic
 def create_entry(*, account, book, dry_run=False, **data):
-    values, transfer = account.resolve_entry_tagregexes(data)
+    values, transfer = account.resolve_entry_tagregexes(data, book=book)
     values["account"] = account.pk
     values.setdefault("when", utc_today())
     values.setdefault("is_income", False)

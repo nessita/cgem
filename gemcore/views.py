@@ -66,7 +66,8 @@ COUNTRY_BY_CURRENCY = {
 }
 
 
-def preview_retagging(entries, available_asset_ids):
+def preview_retagging(entries, available_asset_ids, *, book):
+    book.prefetch_tagregexes()
     changes = []
     snapshot = []
     default_tag = settings.ENTRY_TAGS["default"]
@@ -77,7 +78,7 @@ def preview_retagging(entries, available_asset_ids):
         error = ""
         try:
             values = entry.preview_tag_regexes(
-                available_asset_ids=available_asset_ids
+                available_asset_ids=available_asset_ids, book=book
             )
         except ValidationError as validation_error:
             status = (
@@ -700,6 +701,7 @@ def entries(request, book_slug):
                         ),
                     ),
                     set(assets.values_list("pk", flat=True)),
+                    book=book,
                 )
             )
             context["preview"] = signing.dumps(
@@ -824,6 +826,7 @@ def entry_retag(request, book_slug):
         context = preview_retagging(
             entries,
             set(Asset.objects.by_book(book).values_list("pk", flat=True)),
+            book=book,
         )
         if context["snapshot"] == preview["entries"]:
             changed = []
@@ -1046,6 +1049,8 @@ def entry_merge(request, book_slug):
 @login_required
 def load_from_file(request, book_slug):
     book = get_object_or_404(Book, slug=book_slug, users=request.user)
+    results = []
+    account = None
 
     if request.method == "POST":
         form = CSVExpenseForm(
@@ -1060,7 +1065,6 @@ def load_from_file(request, book_slug):
                 )
                 return HttpResponseRedirect(".")
 
-            results = []
             uploaded_files = form.cleaned_data["csv_file"]
             for uploaded_file in uploaded_files or [None]:
                 result = {
@@ -1103,15 +1107,12 @@ def load_from_file(request, book_slug):
                     errors=parsed["errors"],
                 )
 
-            return render(
-                request,
-                "gemcore/load-results.html",
-                {"book": book, "account": account, "results": results},
-            )
+            form = CSVExpenseForm(book=book, initial={"account": account.pk})
+            form.fields["account"].widget.attrs.pop("autofocus", None)
     else:
         form = CSVExpenseForm(book=book)
 
-    context = dict(form=form, book=book)
+    context = dict(form=form, book=book, account=account, results=results)
     return render(request, "gemcore/load.html", context)
 
 
