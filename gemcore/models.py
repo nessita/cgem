@@ -214,6 +214,12 @@ class Book(models.Model):
             self.slug = slugify(self.name)
         return super(Book, self).save(*args, **kwargs)
 
+    def prefetch_tagregexes(self, *, refresh=False):
+        if refresh:
+            self.__dict__.pop("prefetched_tagregexes", None)
+        models.prefetch_related_objects([self], _tagregexes_prefetch())
+        return self
+
     def latest_entries(self):
         return self.entry_set.all().order_by("-when")[:5]
 
@@ -520,41 +526,49 @@ class Account(models.Model):
             self.slug = slugify(self.name)
         return super(Account, self).save(*args, **kwargs)
 
-    def tags_for(self, value):
+    def tags_for(self, value, *, book=None):
         tags = {}
-        for tagregex in self.matching_tag_regexes(value):
+        for tagregex in self.matching_tag_regexes(value, book=book):
             tags[tagregex.tag] = (tagregex.transfer, tagregex.asset)
         return tags
 
-    def matching_tag_regexes(self, value):
+    def matching_tag_regexes(self, value, *, book=None):
         tagregexes = getattr(self, "prefetched_tagregexes", None)
         if tagregexes is None:
             tagregexes = self.tagregex_set.select_related("transfer", "asset")
-        for tagregex in tagregexes:
-            match = validate_tagregex(re.match, tagregex.regex, value)
-            if match:
-                yield tagregex
+        matched = [
+            tagregex
+            for tagregex in tagregexes
+            if validate_tagregex(re.match, tagregex.regex, value)
+        ]
+        if not matched and book is not None:
+            book.prefetch_tagregexes()
+            matched = [
+                tagregex
+                for tagregex in book.prefetched_tagregexes
+                if validate_tagregex(re.match, tagregex.regex, value)
+            ]
+        yield from matched
 
     def prefetch_tagregexes(self):
         models.prefetch_related_objects([self], _tagregexes_prefetch())
         return self
 
-    def resolve_entry_tagregexes(self, data):
-        """Require prefetching to avoi extra queries in entry processing."""
+    def resolve_entry_tagregexes(self, *, book, **data):
+        """Require account prefetching to avoid queries per entry."""
         if not hasattr(self, "prefetched_tagregexes"):
             raise ValueError(
                 "Call prefetch_tagregexes() before resolving tag regexes."
             )
-        tagregexes = list(self.matching_tag_regexes(data["what"]))
-        values = data.copy()
-        if "tags" not in values:
-            values["tags"] = list(
+        tagregexes = list(self.matching_tag_regexes(data["what"], book=book))
+        if "tags" not in data:
+            data["tags"] = list(
                 dict.fromkeys(tagregex.tag for tagregex in tagregexes)
             ) or [settings.ENTRY_TAGS["default"]]
-        if len(values["tags"]) != 1:
+        if len(data["tags"]) != 1:
             raise ValidationError({"tags": "Choose exactly one tag."})
 
-        if "asset" not in values:
+        if "asset" not in data:
             assets = {
                 tagregex.asset_id: tagregex.asset
                 for tagregex in tagregexes
@@ -564,7 +578,7 @@ class Account(models.Model):
                 msg = "Matched tag regexes specify multiple assets."
                 raise ValidationError({"asset": msg})
 
-            values["asset"] = next(iter(assets.values()), None)
+            data["asset"] = next(iter(assets.values()), None)
 
         transfers = {
             tagregex.transfer_id: tagregex.transfer
@@ -580,7 +594,7 @@ class Account(models.Model):
             msg = "A transfer must use a different account."
             raise ValidationError({"account": msg})
 
-        return values, transfer
+        return {"book": book, **data}, transfer
 
 
 class AssetManager(models.Manager):
@@ -634,7 +648,23 @@ class Asset(models.Model):
 
 
 class TagRegex(models.Model):
-    account = models.ForeignKey(Account, on_delete=models.CASCADE)
+    account = models.ForeignKey(
+        Account,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        help_text="Select an account, or a book for a generic tag regex.",
+    )
+    book = models.ForeignKey(
+        Book,
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        help_text=(
+            "Applies to every account in this book when no account-specific "
+            "tag regex matches. Leave blank for account-specific tag regexes."
+        ),
+    )
     asset = models.ForeignKey(
         Asset, on_delete=models.CASCADE, null=True, blank=True
     )
@@ -652,6 +682,49 @@ class TagRegex(models.Model):
 
     class Meta:
         unique_together = ("account", "regex", "tag")
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(account__isnull=False, book__isnull=True)
+                    | models.Q(
+                        account__isnull=True,
+                        book__isnull=False,
+                        asset__isnull=True,
+                        transfer__isnull=True,
+                    )
+                ),
+                name="tagregex_scope",
+            ),
+            models.UniqueConstraint(
+                fields=["book", "regex", "tag"],
+                name="tagregex_book_regex_tag_unique",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
+        errors = {}
+        has_account = (
+            self.account_id is not None
+            or self._state.fields_cache.get("account") is not None
+        )
+        has_book = (
+            self.book_id is not None
+            or self._state.fields_cache.get("book") is not None
+        )
+        if has_account == has_book:
+            errors["account"] = "Select either an account or a book."
+        if has_book:
+            if self.asset_id:
+                errors["asset"] = (
+                    "Book-wide tag regexes cannot assign an asset."
+                )
+            if self.transfer_id:
+                errors["transfer"] = (
+                    "Book-wide tag regexes cannot specify a transfer account."
+                )
+        if errors:
+            raise ValidationError(errors)
 
 
 class Entry(models.Model):
@@ -710,12 +783,14 @@ class Entry(models.Model):
     def money(self):
         return self.amount if self.is_income else -self.amount
 
-    def preview_tag_regexes(self, *, available_asset_ids=None):
+    def preview_tag_regexes(self, *, available_asset_ids=None, book=None):
+        book = self.book if book is None else book
         account = self.account.prefetch_tagregexes()
         values = None
-        if any(account.matching_tag_regexes(self.what)):
+        if any(account.matching_tag_regexes(self.what, book=book)):
             values, transfer = account.resolve_entry_tagregexes(
-                {"what": self.what}
+                book=book,
+                what=self.what,
             )
             if transfer is not None:
                 raise ValidationError(
