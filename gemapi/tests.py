@@ -9,7 +9,7 @@ from django.test import override_settings
 from django.urls import reverse
 
 from gemcore.constants import TAGS, ChoicesMixin
-from gemcore.models import Account, Asset, Entry
+from gemcore.models import Account, Asset, Entry, TagRegex
 from gemcore.parser import CSVParser
 from gemcore.tests.helpers import BaseTestCase
 
@@ -210,6 +210,113 @@ class EntriesViewTestCase(BaseTestCase):
         self.assertEqual(response.status_code, 400, response.content)
         self.assertIn("account", response.json()["errors"][0]["errors"])
 
+    def test_book_tagregex_lookup_is_shared_across_bulk_accounts(self):
+        auth = self.make_auth_header()
+        book = self.factory.make_book(users=[self.api_user])
+        accounts = [self.factory.make_account(users=[self.api_user])]
+        expected_tags = [[TAGS[0]]]
+        TagRegex.objects.create(book=book, regex=r"^Market", tag=TAGS[0])
+
+        def execute():
+            return self.client.post(
+                self.book_url(book.slug),
+                data=[
+                    {
+                        "account": account.slug,
+                        "what": f"Market {len(accounts)} {index}",
+                        "when": "2026-11-01",
+                        "amount": "12.50",
+                        "country": "US",
+                    }
+                    for index, account in enumerate(accounts)
+                ],
+                content_type="application/json",
+                **auth,
+            )
+
+        def make_more():
+            for index in range(7):
+                account = self.factory.make_account(users=[self.api_user])
+                accounts.append(account)
+                tag = TAGS[0]
+                if index % 2:
+                    tag = TAGS[1]
+                    account.tagregex_set.create(regex=r"^Market", tag=tag)
+                expected_tags.append([tag])
+
+        with self.assertQueryCountUnchanged(
+            execute=execute,
+            make_more=make_more,
+            query_filter=lambda query: (
+                '"gemcore_tagregex"."book_id" IN' in query["sql"]
+            ),
+        ) as comparison:
+            self.assertEqual(comparison.before_count, 1)
+            self.assertEqual(comparison.after_count, 1)
+            for response, tags, queries in (
+                (
+                    comparison.before,
+                    expected_tags[:1],
+                    comparison.before_queries,
+                ),
+                (comparison.after, expected_tags, comparison.after_queries),
+            ):
+                self.assertEqual(response.status_code, 201, response.content)
+                # Account lookups are cached per distinct account, not row.
+                self.assertEqual(
+                    sum(
+                        'FROM "gemcore_tagregex"' in row["sql"]
+                        for row in queries
+                    ),
+                    len(tags) + 1,
+                )
+                self.assertEqual(
+                    [row["tags"] for row in response.json()["entries"]], tags
+                )
+
+    def test_book_tagregex_queries_do_not_grow_with_bulk_rows(self):
+        auth = self.make_auth_header()
+        book = self.factory.make_book(users=[self.api_user])
+        account = self.factory.make_account(users=[self.api_user])
+        TagRegex.objects.create(book=book, regex=r"^Market", tag=TAGS[0])
+        items = [0]
+
+        def execute():
+            return self.client.post(
+                self.book_url(book.slug),
+                data=[
+                    {
+                        "account": account.slug,
+                        "what": f"Market {len(items)} {index}",
+                        "when": "2026-11-01",
+                        "amount": "12.50",
+                        "country": "US",
+                    }
+                    for index in items
+                ],
+                content_type="application/json",
+                **auth,
+            )
+
+        with self.assertQueryCountUnchanged(
+            execute=execute,
+            make_more=lambda: items.extend(range(1, 8)),
+            query_filter=lambda query: (
+                'FROM "gemcore_tagregex"' in query["sql"]
+            ),
+        ) as comparison:
+            self.assertEqual(comparison.before_count, 2)
+            self.assertEqual(comparison.after_count, 2)
+            for response, count in (
+                (comparison.before, 1),
+                (comparison.after, 8),
+            ):
+                self.assertEqual(response.status_code, 201, response.content)
+                self.assertEqual(
+                    [row["tags"] for row in response.json()["entries"]],
+                    [[TAGS[0]]] * count,
+                )
+
     def test_listing_query_count_does_not_grow_with_entry_count(self):
         auth = self.make_auth_header()
         account = self.factory.make_account(users=[self.api_user])
@@ -325,6 +432,35 @@ class EntriesViewTestCase(BaseTestCase):
 
         entry = Entry.objects.get()
         self.assertEqual(entry.tags, [settings.ENTRY_TAGS["default"]])
+
+    def test_api_uses_book_tagregexes_with_account_specific_precedence(self):
+        auth = self.make_auth_header()
+        book = self.factory.make_book(users=[self.api_user])
+        accounts = [
+            self.factory.make_account(users=[self.api_user]) for _ in range(2)
+        ]
+        TagRegex.objects.create(book=book, regex=r"^Market", tag=TAGS[0])
+        accounts[1].tagregex_set.create(regex=r"^Market", tag=TAGS[1])
+        response = self.client.post(
+            self.book_url(book.slug),
+            data=[
+                {
+                    "account": account.slug,
+                    "when": "2026-11-01",
+                    "what": "Market purchase",
+                    "amount": "12.50",
+                    "country": "US",
+                }
+                for account in accounts
+            ],
+            content_type="application/json",
+            **auth,
+        )
+        self.assertEqual(response.status_code, 201, response.content)
+        self.assertEqual(
+            [entry["tags"] for entry in response.json()["entries"]],
+            [[TAGS[0]], [TAGS[1]]],
+        )
 
     def test_tagregexes_infer_tags_and_asset_but_allow_explicit_values(self):
         auth = self.make_auth_header()

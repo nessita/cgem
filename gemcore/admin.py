@@ -15,6 +15,14 @@ class TagRegexInline(admin.StackedInline):
     model = TagRegex
     extra = 1
     fk_name = "account"
+    exclude = ("book",)
+
+
+class BookTagRegexInline(admin.StackedInline):
+    model = TagRegex
+    extra = 1
+    fk_name = "book"
+    fields = ("regex", "tag")
 
 
 class AccountAdmin(admin.ModelAdmin):
@@ -58,6 +66,7 @@ class AssetAdmin(admin.ModelAdmin):
 
 class BookAdmin(admin.ModelAdmin):
     prepopulated_fields = {"slug": ("name",)}
+    inlines = (BookTagRegexInline,)
 
 
 class TagListFilter(admin.SimpleListFilter):
@@ -109,8 +118,9 @@ class ParserConfigAdmin(admin.ModelAdmin):
 
 
 class TagRegexAdmin(admin.ModelAdmin):
-    list_display = ("regex", "tag", "account")
-    list_filter = ("account", "asset", "tag")
+    list_display = ("regex", "tag", "book", "account")
+    list_select_related = ("book", "account")
+    list_filter = ("book", "account", "asset", "tag")
     search_fields = ("regex",)
 
 

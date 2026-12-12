@@ -6,7 +6,7 @@ from io import StringIO
 from django.conf import settings
 
 from gemcore.constants import TAGS
-from gemcore.models import Account, Entry
+from gemcore.models import Account, Entry, TagRegex
 from gemcore.parser import CSVParser
 from gemcore.tests.helpers import BaseTestCase
 
@@ -671,8 +671,77 @@ class CSVParserTestCase(BaseTestCase):
                         self.assertEqual(result["errors"], [])
                         self.assertEqual(len(result["entries"]), count)
                     self.assertEqual(
-                        comparison.before_count, 0 if prefetched else 1
+                        comparison.before_count, 1 if prefetched else 2
                     )
+
+    def test_book_tagregex_queries_do_not_grow_with_import_size(self):
+        account = self.make_account_with_parser(
+            when=[0], what=[1], amount=[2], country="US"
+        )
+        user = account.users.get()
+        book = self.factory.make_book(users=[user])
+        TagRegex.objects.create(book=book, regex=r"^Market", tag=TAGS[0])
+        for prefetched in (False, True):
+            with self.subTest(prefetched=prefetched):
+                source = account
+                if prefetched:
+                    source = Account.objects.prefetch_tagregexes().get(
+                        pk=account.pk
+                    )
+                parser = CSVParser(source)
+                items = [0]
+
+                def execute():
+                    stream = StringIO(
+                        "".join(
+                            f"2026-11-01,Market {prefetched} "
+                            f"{len(items)} {i},-12\n"
+                            for i in items
+                        )
+                    )
+                    return parser.parse(stream, book=book, user=user)
+
+                with self.assertQueryCountUnchanged(
+                    execute=execute,
+                    make_more=lambda: items.extend(range(1, 8)),
+                    query_filter=lambda query: (
+                        'FROM "gemcore_tagregex"' in query["sql"]
+                    ),
+                ) as comparison:
+                    expected_queries = 1 if prefetched else 2
+                    self.assertEqual(comparison.before_count, expected_queries)
+                    self.assertEqual(comparison.after_count, expected_queries)
+                    for result, count in (
+                        (comparison.before, 1),
+                        (comparison.after, 8),
+                    ):
+                        self.assertEqual(result["errors"], [])
+                        self.assertEqual(len(result["entries"]), count)
+                        self.assertEqual(
+                            [entry.tags for entry in result["entries"]],
+                            [[TAGS[0]]] * count,
+                        )
+
+    def test_book_tagregex_edits_are_seen_on_the_next_import(self):
+        account = self.make_account_with_parser(
+            when=[0], what=[1], amount=[2], country="US"
+        )
+        user = account.users.get()
+        book = self.factory.make_book(users=[user])
+        rule = TagRegex.objects.create(
+            book=book, regex=r"^Market", tag=TAGS[0]
+        )
+        parser = CSVParser(account)
+        for tag in TAGS[:2]:
+            rule.tag = tag
+            rule.save(update_fields=["tag"])
+            result = parser.parse(
+                StringIO(f"2026-11-01,Market {tag},-12.50\n"),
+                book=book,
+                user=user,
+            )
+            self.assertEqual(result["errors"], [])
+            self.assertEqual(result["entries"][0].tags, [tag])
 
     def test_tagregex_edits_are_seen_on_the_next_import(self):
         account = self.make_account_with_parser(

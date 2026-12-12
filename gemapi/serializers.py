@@ -98,7 +98,9 @@ class EntrySerializer(serializers.ModelSerializer):
             )
         data["book"] = book
         try:
-            values, _ = data["account"].resolve_entry_tagregexes(data)
+            values, _ = data["account"].resolve_entry_tagregexes(
+                data, book=book
+            )
         except exceptions.ValidationError as error:
             raise entry_validation_error(error) from error
         return values
