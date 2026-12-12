@@ -14,6 +14,7 @@ from gemcore.models import (
     Account,
     AmountTransform,
     Asset,
+    Book,
     Entry,
     ParserConfig,
     TagRegex,
@@ -759,7 +760,112 @@ class BookTestCase(BaseTestCase):
 
 
 class AccountTestCase(BaseTestCase):
+    def test_book_tagregexes_apply_to_all_accounts_only_in_that_book(self):
+        book = self.factory.make_book()
+        other_book = self.factory.make_book()
+        generic = TagRegex.objects.create(
+            book=book, regex=r"^Market", tag=TAGS[0]
+        )
+        book.prefetch_tagregexes()
+        other_book.prefetch_tagregexes()
+        accounts = [self.factory.make_account() for _ in range(2)]
+        for account in accounts:
+            account.prefetch_tagregexes()
+            with self.assertNumQueries(0):
+                matches = list(
+                    account.matching_tag_regexes("Market purchase", book=book)
+                )
+                self.assertEqual(matches, [generic])
+                self.assertEqual(
+                    list(
+                        account.matching_tag_regexes(
+                            "Market purchase", book=other_book
+                        )
+                    ),
+                    [],
+                )
+                values, _ = account.resolve_entry_tagregexes(
+                    book=book,
+                    what="Market purchase",
+                )
+                self.assertEqual(values["tags"], [TAGS[0]])
+
+    def test_account_matches_take_precedence_over_book_matches(self):
+        book = self.factory.make_book()
+        account = self.factory.make_account()
+        TagRegex.objects.create(book=book, regex=r"^Market", tag=TAGS[0])
+        specific = TagRegex.objects.create(
+            account=account, regex=r"^Market exception", tag=TAGS[1]
+        )
+        account.prefetch_tagregexes()
+        book.prefetch_tagregexes()
+        with self.assertNumQueries(0):
+            values, _ = account.resolve_entry_tagregexes(
+                book=book,
+                what="Market exception",
+            )
+            self.assertEqual(values["tags"], [TAGS[1]])
+            self.assertEqual(
+                list(
+                    account.matching_tag_regexes("Market exception", book=book)
+                ),
+                [specific],
+            )
+            values, _ = account.resolve_entry_tagregexes(
+                book=book,
+                what="Market regular purchase",
+            )
+            self.assertEqual(values["tags"], [TAGS[0]])
+
+    def test_conflicting_book_matches_are_rejected(self):
+        book = self.factory.make_book()
+        account = self.factory.make_account().prefetch_tagregexes()
+        for tag in TAGS[:2]:
+            TagRegex.objects.create(book=book, regex=r"^Market", tag=tag)
+        with self.assertRaisesMessage(ValidationError, "Choose exactly one"):
+            account.resolve_entry_tagregexes(book=book, what="Market purchase")
+
+    def test_book_tagregex_query_count_does_not_grow_with_accounts(self):
+        book = self.factory.make_book()
+        TagRegex.objects.create(book=book, regex=r"^Market", tag=TAGS[0])
+        accounts = [self.factory.make_account().prefetch_tagregexes()]
+
+        def execute():
+            # Each measurement starts without a cached book regex list.
+            fresh_book = Book.objects.get(pk=book.pk)
+            return [
+                account.resolve_entry_tagregexes(
+                    book=fresh_book,
+                    what="Market purchase",
+                )[0]["tags"]
+                for account in accounts
+            ]
+
+        def make_more():
+            for index in range(7):
+                accounts.append(
+                    self.factory.make_account().prefetch_tagregexes()
+                )
+                TagRegex.objects.create(
+                    book=book,
+                    regex=r"^Market" + ".*" * (index + 1),
+                    tag=TAGS[0],
+                )
+
+        with self.assertQueryCountUnchanged(
+            execute=execute,
+            make_more=make_more,
+            query_filter=lambda query: (
+                'FROM "gemcore_tagregex"' in query["sql"]
+            ),
+        ) as comparison:
+            self.assertEqual(comparison.before_count, 1)
+            self.assertEqual(comparison.after_count, 1)
+            self.assertEqual(comparison.before, [[TAGS[0]]])
+            self.assertEqual(comparison.after, [[TAGS[0]]] * 8)
+
     def test_malformed_stored_tagregexes_raise_safe_validation_errors(self):
+        book = self.factory.make_book()
         for pattern, position in (("[", 0), ("a{4294967296}", None)):
             account = self.factory.make_account()
             account.tagregex_set.create(regex=pattern, tag=TAGS[0])
@@ -771,7 +877,8 @@ class AccountTestCase(BaseTestCase):
                 (lambda: account.tags_for("Entry"), 1),
                 (
                     lambda: prefetched.resolve_entry_tagregexes(
-                        {"what": "Entry"}
+                        book=book,
+                        what="Entry",
                     ),
                     0,
                 ),
@@ -794,6 +901,7 @@ class AccountTestCase(BaseTestCase):
                 )
 
     def test_instance_prefetch_loads_once_without_reloading_the_account(self):
+        book = self.factory.make_book().prefetch_tagregexes()
         asset = Asset.objects.create(
             name="Tag regex asset", since=date(2020, 1, 1)
         )
@@ -809,7 +917,8 @@ class AccountTestCase(BaseTestCase):
             with self.subTest(populated=populated), self.assertNumQueries(0):
                 self.assertIs(account.prefetch_tagregexes(), account)
                 values, transfer = account.resolve_entry_tagregexes(
-                    {"what": "Matched entry"}
+                    book=book,
+                    what="Matched entry",
                 )
                 self.assertEqual(values["asset"], asset if populated else None)
                 self.assertEqual(transfer, target if populated else None)
@@ -817,7 +926,31 @@ class AccountTestCase(BaseTestCase):
                     len(account.prefetched_tagregexes), int(populated)
                 )
 
+    def test_resolution_preserves_book_without_mutating_input(self):
+        book = self.factory.make_book()
+        TagRegex.objects.create(book=book, regex=r"^Market", tag=TAGS[0])
+        book.prefetch_tagregexes()
+        account = self.factory.make_account().prefetch_tagregexes()
+        data = {
+            "book": book,
+            "what": "Market purchase",
+            "notes": "Original note",
+            "amount": Decimal("12.50"),
+        }
+        original = data.copy()
+        with self.assertNumQueries(0):
+            values, transfer = account.resolve_entry_tagregexes(**data)
+        self.assertIs(values["book"], book)
+        self.assertEqual(values["tags"], [TAGS[0]])
+        self.assertEqual(values["notes"], original["notes"])
+        self.assertEqual(values["amount"], original["amount"])
+        self.assertIsNone(transfer)
+        self.assertEqual(data, original)
+        self.assertNotIn("tags", data)
+        self.assertNotIn("asset", data)
+
     def test_tagregex_resolution_requires_prefetching_without_queries(self):
+        book = self.factory.make_book()
         account = self.factory.make_account()
         with (
             self.assertNumQueries(0),
@@ -826,9 +959,10 @@ class AccountTestCase(BaseTestCase):
                 "Call prefetch_tagregexes() before resolving tag regexes.",
             ),
         ):
-            account.resolve_entry_tagregexes({"what": "Entry"})
+            account.resolve_entry_tagregexes(book=book, what="Entry")
 
     def test_tagregex_resolution_uses_prefetched_account_without_queries(self):
+        book = self.factory.make_book()
         account = self.factory.make_account()
         target = self.factory.make_account()
         asset = Asset.objects.create(
@@ -852,7 +986,9 @@ class AccountTestCase(BaseTestCase):
             account = Account.objects.prefetch_tagregexes().get(pk=account.pk)
 
         with self.assertQueryCountUnchanged(
-            execute=lambda: account.resolve_entry_tagregexes(data),
+            execute=lambda: account.resolve_entry_tagregexes(
+                book=book, **data
+            ),
             make_more=make_more,
         ) as comparison:
             self.assertEqual(comparison.before_count, 0)
@@ -934,6 +1070,61 @@ class AccountTestCase(BaseTestCase):
 
 
 class TagRegexTestCase(BaseTestCase):
+    def test_tagregex_requires_exactly_one_scope(self):
+        account = self.factory.make_account()
+        book = self.factory.make_book()
+        for fields in ({}, {"account": account, "book": book}):
+            regex = TagRegex(regex=r"^Market", tag=TAGS[0], **fields)
+            with self.subTest(fields=fields):
+                with self.assertRaisesMessage(
+                    ValidationError, "Select either an account or a book."
+                ):
+                    regex.full_clean()
+                with (
+                    transaction.atomic(),
+                    self.assertRaisesMessage(IntegrityError, "tagregex_scope"),
+                ):
+                    regex.save()
+
+    def test_book_tagregexes_cannot_assign_assets_or_transfers(self):
+        book = self.factory.make_book()
+        asset = Asset.objects.create(name="Asset", since=date(2020, 1, 1))
+        account = self.factory.make_account()
+        for field, value in (("asset", asset), ("transfer", account)):
+            regex = TagRegex(
+                book=book, regex=r"^Market", tag=TAGS[0], **{field: value}
+            )
+            with self.subTest(field=field):
+                with self.assertRaisesMessage(
+                    ValidationError, "Book-wide tag regexes cannot"
+                ):
+                    regex.full_clean()
+                with (
+                    transaction.atomic(),
+                    self.assertRaisesMessage(IntegrityError, "tagregex_scope"),
+                ):
+                    regex.save()
+
+    def test_book_tagregexes_are_unique_within_their_book(self):
+        book = self.factory.make_book()
+        TagRegex.objects.create(book=book, regex=r"^Market", tag=TAGS[0])
+        with (
+            transaction.atomic(),
+            self.assertRaisesMessage(
+                IntegrityError, "tagregex_book_regex_tag_unique"
+            ),
+        ):
+            TagRegex.objects.create(book=book, regex=r"^Market", tag=TAGS[0])
+        TagRegex.objects.create(
+            book=self.factory.make_book(), regex=r"^Market", tag=TAGS[0]
+        )
+
+    def test_scope_validation_accepts_unsaved_inline_parents(self):
+        for scope, parent in (("book", Book()), ("account", Account())):
+            regex = TagRegex(regex=r"^Market", tag=TAGS[0], **{scope: parent})
+            with self.subTest(scope=scope), self.assertNumQueries(0):
+                regex.clean()
+
     def test_diagnostics_are_escaped_only_in_logs(self):
         patterns = (
             "[\r-\x00]",

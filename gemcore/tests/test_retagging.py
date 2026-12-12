@@ -7,7 +7,7 @@ from django.test import override_settings
 from django.urls import reverse
 
 from gemcore.constants import TAGS
-from gemcore.models import Asset, Entry
+from gemcore.models import Asset, Entry, TagRegex
 from gemcore.tests.helpers import BaseTestCase
 
 
@@ -25,6 +25,135 @@ class EntryRetaggingTestCase(BaseTestCase):
         )
         self.client.force_login(user)
         return book, account, entry
+
+    def test_book_tagregexes_apply_and_edits_require_a_fresh_preview(self):
+        book, account, entry = self.make_retagging_context()
+        choices = [tag for tag in TAGS if tag != entry.tags[0]]
+        rule = TagRegex.objects.create(
+            book=book, regex=r"^Coffee", tag=choices[0]
+        )
+        preview = self.client.post(
+            reverse("entries", args=[book.slug]),
+            {"entry": [entry.pk], "retag-selected": ""},
+        )
+        self.assertEqual(preview.context["changes"][0]["tags"], [choices[0]])
+        rule.tag = choices[1]
+        rule.save(update_fields=["tag"])
+        response = self.client.post(
+            reverse("retag-entries", args=[book.slug]),
+            {"preview": preview.context["preview"]},
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertIs(response.context["preview_changed"], True)
+        self.assertEqual(response.context["changes"][0]["tags"], [choices[1]])
+        entry.refresh_from_db()
+        self.assertEqual(entry.tags, [settings.ENTRY_TAGS["default"]])
+        response = self.client.post(
+            reverse("retag-entries", args=[book.slug]),
+            {"preview": response.context["preview"]},
+        )
+        self.assertEqual(response.status_code, 302)
+        entry.refresh_from_db()
+        self.assertEqual(entry.tags, [choices[1]])
+
+    def test_book_tagregex_queries_do_not_grow_with_selected_accounts(self):
+        book, account, entry = self.make_retagging_context()
+        tag = next(tag for tag in TAGS if tag != entry.tags[0])
+        TagRegex.objects.create(book=book, regex=r"^Coffee", tag=tag)
+        ids = [entry.pk]
+
+        def make_more():
+            for index in range(3):
+                extra = self.factory.make_entry(
+                    book=book, what=f"Coffee {index}"
+                )
+                ids.append(extra.pk)
+
+        with self.assertQueryCountUnchanged(
+            execute=lambda: self.client.post(
+                reverse("entries", args=[book.slug]),
+                {"entry": ids, "retag-selected": ""},
+            ),
+            make_more=make_more,
+        ) as comparison:
+            for response, count in (
+                (comparison.before, 1),
+                (comparison.after, 4),
+            ):
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(len(response.context["changes"]), count)
+                self.assertEqual(
+                    [row["tags"] for row in response.context["changes"]],
+                    [[tag]] * count,
+                )
+            for queries in (
+                comparison.before_queries,
+                comparison.after_queries,
+            ):
+                self.assertEqual(
+                    sum(
+                        'FROM "gemcore_tagregex"' in row["sql"]
+                        for row in queries
+                    ),
+                    2,
+                )
+
+    def test_book_tagregex_apply_queries_do_not_grow_with_accounts(self):
+        book, account, entry = self.make_retagging_context()
+        tag = next(tag for tag in TAGS if tag != entry.tags[0])
+        TagRegex.objects.create(book=book, regex=r"^Coffee", tag=tag)
+        ids = [entry.pk]
+
+        def execute():
+            preview = self.client.post(
+                reverse("entries", args=[book.slug]),
+                {"entry": ids, "retag-selected": ""},
+            )
+            return self.client.post(
+                reverse("retag-entries", args=[book.slug]),
+                {"preview": preview.context["preview"]},
+            )
+
+        def make_more():
+            for index in range(3):
+                extra = self.factory.make_entry(
+                    book=book, what=f"Coffee {index}"
+                )
+                ids.append(extra.pk)
+
+        with self.assertQueryCountUnchanged(
+            execute=execute,
+            make_more=make_more,
+        ) as comparison:
+            self.assertEqual(comparison.before.status_code, 302)
+            self.assertEqual(comparison.after.status_code, 302)
+            for queries in (
+                comparison.before_queries,
+                comparison.after_queries,
+            ):
+                self.assertEqual(
+                    sum(
+                        'FROM "gemcore_tagregex"' in row["sql"]
+                        for row in queries
+                    ),
+                    4,
+                )
+                self.assertEqual(
+                    sum(
+                        row["sql"].startswith("UPDATE")
+                        and Entry._meta.db_table in row["sql"]
+                        for row in queries
+                    ),
+                    1,
+                )
+            self.assertEqual(
+                list(
+                    book.entry_set.order_by("pk").values_list(
+                        "tags", flat=True
+                    )
+                ),
+                [[tag]] * len(ids),
+            )
 
     def test_preview_and_apply_only_change_selected_tags_and_assets(self):
         book, account, entry = self.make_retagging_context()
