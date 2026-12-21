@@ -760,6 +760,23 @@ class BookTestCase(BaseTestCase):
 
 
 class AccountTestCase(BaseTestCase):
+    def test_labels_preserve_single_and_shared_owner_display(self):
+        for count in (0, 1, 2):
+            with self.subTest(owners=count):
+                users = [self.factory.make_user() for _ in range(count)]
+                account = self.factory.make_account(users=users)
+                expected = f"{account.currency} {account.name}"
+                if count == 1:
+                    expected += f" {users[0].username}"
+                fetched = Account.objects.get(pk=account.pk)
+                with self.assertNumQueries(1):
+                    self.assertEqual(str(fetched), expected)
+                prefetched = Account.objects.prefetch_related("users").get(
+                    pk=account.pk
+                )
+                with self.assertNumQueries(0):
+                    self.assertEqual(str(prefetched), expected)
+
     def test_book_tagregexes_apply_to_all_accounts_only_in_that_book(self):
         book = self.factory.make_book()
         other_book = self.factory.make_book()
