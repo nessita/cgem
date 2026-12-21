@@ -242,7 +242,16 @@ def home(request):
 @require_GET
 @login_required
 def books(request):
-    books = request.user.book_set.all()
+    books = request.user.book_set.prefetch_related(
+        "users",
+        Prefetch(
+            "entry_set",
+            queryset=Entry.objects.select_related("account")
+            .prefetch_related("account__users")
+            .order_by("-when")[:5],
+            to_attr="latest_entries",
+        ),
+    )
     context = dict(books=books)
     return render(request, "gemcore/books.html", context)
 
@@ -509,7 +518,7 @@ def list_filter_context(request, filters):
 def entries(request, book_slug):
     book = get_object_or_404(Book, slug=book_slug, users=request.user)
     entries, filters, available = parse_request(request, book)
-    accounts = Account.objects.by_book(book)
+    accounts = Account.objects.by_book(book).prefetch_related("users")
     assets = Asset.objects.by_book(book)
     update_selection = (
         request.method == "POST"
@@ -571,6 +580,11 @@ def entries(request, book_slug):
 
             messages.error(request, error)
             return HttpResponseRedirect(here)
+
+        if "retag-selected" not in request.POST:
+            entries = entries.select_related(
+                "book", "who", "account"
+            ).prefetch_related("account__users")
 
         if "change-account" in request.POST:
             if edit_account_form.is_valid():
@@ -740,7 +754,11 @@ def entries(request, book_slug):
         return render(request, template, context)
 
     # Selection updates share pagination so they stay scoped to this page.
-    entries = entries.order_by(*ENTRY_ORDERING)
+    entries = (
+        entries.select_related("who", "account", "asset")
+        .prefetch_related("account__users")
+        .order_by(*ENTRY_ORDERING)
+    )
 
     pagination = paginate_results(request, entries)
     entries = pagination["page_obj"]
@@ -981,7 +999,7 @@ def entry(request, book_slug, entry_id=None):
 @login_required
 def entry_remove(request, book_slug, entry_id=None):
     book = get_object_or_404(Book, slug=book_slug, users=request.user)
-    entries = book.entry_set.all()
+    entries = book.entry_set.prefetch_related("book", "who", "account__users")
     qs = request.GET.urlencode()
     if request.method == "GET":
         entries = entries.filter(id=entry_id)
@@ -1019,6 +1037,9 @@ def entry_merge(request, book_slug):
     entries, filters, available = parse_request(
         request, book, id__in=request.POST.getlist("entry")
     )
+    entries = entries.select_related(
+        "book", "who", "account"
+    ).prefetch_related("account__users")
 
     if not entries:
         raise Http404()
@@ -1182,7 +1203,7 @@ def balance(
     request, book_slug, account_slug=None, currency=None, start=None, end=None
 ):
     book = get_object_or_404(Book, slug=book_slug, users=request.user)
-    accounts = Account.objects.by_book(book)
+    accounts = Account.objects.by_book(book).prefetch_related("users")
     currencies = sorted(set(accounts.values_list("currency", flat=True)))
 
     form = None

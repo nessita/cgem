@@ -1,11 +1,12 @@
 import itertools
+from datetime import date
 from decimal import Decimal
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from rest_framework.authtoken.models import Token
 
-from gemcore.models import Account, Book, Entry, ParserConfig, utc_today
+from gemcore.models import Account, Asset, Book, Entry, ParserConfig, utc_today
 
 User = get_user_model()
 
@@ -106,6 +107,23 @@ class Factory(object):
         if save:
             result.save()
         return result
+
+    def make_entry_with_related_objects(
+        self, user, book, *, shared=False, when=None
+    ):
+        author = self.make_user()
+        account = self.make_account(users=[user, author] if shared else [user])
+        asset = Asset.objects.create(
+            name=self.make_slug("Asset"), since=date(2020, 1, 1)
+        )
+        asset.users.add(user)
+        return self.make_entry(
+            book=book,
+            who=author,
+            account=account,
+            asset=asset,
+            when=when or date(2026, 11, 1),
+        )
 
     def make_parser_config(self, name=None, **kwargs):
         i = self.make_integer()

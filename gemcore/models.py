@@ -220,9 +220,6 @@ class Book(models.Model):
         models.prefetch_related_objects([self], _tagregexes_prefetch())
         return self
 
-    def latest_entries(self):
-        return self.entry_set.all().order_by("-when")[:5]
-
     def by_text(self, text):
         return self.entry_set.filter(
             models.Q(what__icontains=text) | models.Q(notes__icontains=text)
@@ -481,7 +478,9 @@ class Book(models.Model):
         try:
             with transaction.atomic():
                 result = Entry.objects.create(**kwargs)
-                Entry.objects.filter(id__in=[e.id for e in entries]).delete()
+                Entry.objects.filter(
+                    id__in=[e.id for e in entries]
+                ).prefetch_related("book", "who", "account").delete()
                 if dry_run:
                     raise DryRunError()
         except DryRunError:
@@ -517,8 +516,9 @@ class Account(models.Model):
 
     def __str__(self):
         result = "%s %s" % (self.currency, self.name)
-        if self.users.count() == 1:
-            result += " %s" % self.users.get().username
+        users = list(self.users.all())
+        if len(users) == 1:
+            result += " %s" % users[0].username
         return result
 
     def save(self, *args, **kwargs):

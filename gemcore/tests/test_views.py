@@ -316,6 +316,34 @@ class HtmxRedirectMiddlewareTestCase(SimpleTestCase):
 
 
 class LoadFromFileViewTestCase(BaseTestCase):
+    def test_load_from_file_account_choices_do_not_add_queries(self):
+        user = self.factory.make_user()
+        book = self.factory.make_book(users=[user])
+        self.client.force_login(user)
+        config = self.factory.make_parser_config(
+            country="US", when=[0], what=[1], amount=[2]
+        )
+        account = self.factory.make_account(users=[user], parser_config=config)
+        self.factory.make_entry(book=book, account=account, who=user)
+        args = [book.slug]
+
+        def make_more():
+            for index in range(7):
+                people = [user]
+                if index % 2:
+                    people.append(self.factory.make_user())
+                self.factory.make_account(users=people, parser_config=config)
+
+        with self.assertQueryCountUnchanged(
+            execute=lambda: self.client.get(
+                reverse("load-from-file", args=args)
+            ),
+            make_more=make_more,
+        ) as comparison:
+            for response in (comparison.before, comparison.after):
+                self.assertEqual(response.status_code, 200)
+                self.assertContains(response, account.name)
+
     def make_import_context(self):
         user = self.factory.make_user()
         book = self.factory.make_book(users=[user])
@@ -722,6 +750,59 @@ class AddEntryTestCase(BaseTestCase):
         cls.user = cls.factory.make_user(password=DEFAULT_PASSWORD)
         cls.book = cls.factory.make_book(users=[cls.user])
         cls.account = cls.factory.make_account(users=[cls.user])
+
+    def test_add_entry_account_choices_do_not_add_queries(self):
+        user = self.factory.make_user()
+        book = self.factory.make_book(users=[user])
+        self.client.force_login(user)
+        config = self.factory.make_parser_config(
+            country="US", when=[0], what=[1], amount=[2]
+        )
+        account = self.factory.make_account(users=[user], parser_config=config)
+        self.factory.make_entry(book=book, account=account, who=user)
+        args = [book.slug]
+
+        def make_more():
+            for index in range(7):
+                people = [user]
+                if index % 2:
+                    people.append(self.factory.make_user())
+                self.factory.make_account(users=people, parser_config=config)
+
+        with self.assertQueryCountUnchanged(
+            execute=lambda: self.client.get(reverse("add-entry", args=args)),
+            make_more=make_more,
+        ) as comparison:
+            for response in (comparison.before, comparison.after):
+                self.assertEqual(response.status_code, 200)
+                self.assertContains(response, account.name)
+
+    def test_entry_account_choices_do_not_add_queries(self):
+        user = self.factory.make_user()
+        book = self.factory.make_book(users=[user])
+        self.client.force_login(user)
+        config = self.factory.make_parser_config(
+            country="US", when=[0], what=[1], amount=[2]
+        )
+        account = self.factory.make_account(users=[user], parser_config=config)
+        entry = self.factory.make_entry(book=book, account=account, who=user)
+        args = [book.slug]
+        args.append(entry.pk)
+
+        def make_more():
+            for index in range(7):
+                people = [user]
+                if index % 2:
+                    people.append(self.factory.make_user())
+                self.factory.make_account(users=people, parser_config=config)
+
+        with self.assertQueryCountUnchanged(
+            execute=lambda: self.client.get(reverse("entry", args=args)),
+            make_more=make_more,
+        ) as comparison:
+            for response in (comparison.before, comparison.after):
+                self.assertEqual(response.status_code, 200)
+                self.assertContains(response, account.name)
 
     def test_htmx_requests_without_session_redirect_to_login(self):
         url = reverse("entries", args=[self.book.slug])
@@ -1132,6 +1213,34 @@ class AccountTransferTestCase(BaseTestCase):
         cls.source_account = cls.factory.make_account(users=[cls.user])
         cls.target_account = cls.factory.make_account(users=[cls.user])
 
+    def test_account_transfer_account_choices_do_not_add_queries(self):
+        user = self.factory.make_user()
+        book = self.factory.make_book(users=[user])
+        self.client.force_login(user)
+        config = self.factory.make_parser_config(
+            country="US", when=[0], what=[1], amount=[2]
+        )
+        account = self.factory.make_account(users=[user], parser_config=config)
+        self.factory.make_entry(book=book, account=account, who=user)
+        args = [book.slug]
+
+        def make_more():
+            for index in range(7):
+                people = [user]
+                if index % 2:
+                    people.append(self.factory.make_user())
+                self.factory.make_account(users=people, parser_config=config)
+
+        with self.assertQueryCountUnchanged(
+            execute=lambda: self.client.get(
+                reverse("account-transfer", args=args)
+            ),
+            make_more=make_more,
+        ) as comparison:
+            for response in (comparison.before, comparison.after):
+                self.assertEqual(response.status_code, 200)
+                self.assertContains(response, account.name)
+
     def test_date_default_follows_utc_midnight(self):
         instants = (
             datetime(2026, 12, 31, 23, 59, tzinfo=UTC),
@@ -1210,6 +1319,32 @@ class BalanceViewTestCase(BaseTestCase):
         cls.user = cls.factory.make_user(password=DEFAULT_PASSWORD)
         cls.book = cls.factory.make_book(users=[cls.user])
         cls.account = cls.factory.make_account(users=[cls.user])
+
+    def test_balance_account_choices_do_not_add_queries(self):
+        user = self.factory.make_user()
+        book = self.factory.make_book(users=[user])
+        self.client.force_login(user)
+        config = self.factory.make_parser_config(
+            country="US", when=[0], what=[1], amount=[2]
+        )
+        account = self.factory.make_account(users=[user], parser_config=config)
+        self.factory.make_entry(book=book, account=account, who=user)
+        args = [book.slug]
+
+        def make_more():
+            for index in range(7):
+                people = [user]
+                if index % 2:
+                    people.append(self.factory.make_user())
+                self.factory.make_account(users=people, parser_config=config)
+
+        with self.assertQueryCountUnchanged(
+            execute=lambda: self.client.get(reverse("balance", args=args)),
+            make_more=make_more,
+        ) as comparison:
+            for response in (comparison.before, comparison.after):
+                self.assertEqual(response.status_code, 200)
+                self.assertContains(response, account.name)
 
     def test_get_by_account(self):
         kwargs = {
@@ -1493,6 +1628,139 @@ class BookPagesTestCase(BaseTestCase):
         cls.user = cls.factory.make_user()
         cls.book = cls.factory.make_book(users=[cls.user])
         cls.account = cls.factory.make_account(users=[cls.user])
+
+    def test_entries_queries_do_not_grow_with_rows_and_related_objects(self):
+        user = self.factory.make_user()
+        book = self.factory.make_book(users=[user])
+        self.client.force_login(user)
+        first = self.factory.make_entry_with_related_objects(user, book)
+        url = reverse("entries", args=[book.slug])
+
+        def make_more():
+            for index in range(7):
+                self.factory.make_entry_with_related_objects(
+                    user, book, shared=bool(index % 2)
+                )
+
+        with self.assertQueryCountUnchanged(
+            execute=lambda: self.client.get(url), make_more=make_more
+        ) as comparison:
+            for response, count in (
+                (comparison.before, 1),
+                (comparison.after, 8),
+            ):
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(len(response.context["entries"]), count)
+                self.assertContains(response, first.account.name)
+                self.assertContains(response, first.asset.name)
+
+    def test_larger_page_size_does_not_add_queries(self):
+        user = self.factory.make_user()
+        book = self.factory.make_book(users=[user])
+        self.client.force_login(user)
+        for index in range(8):
+            self.factory.make_entry_with_related_objects(
+                user, book, shared=bool(index % 2)
+            )
+        url = reverse("entries", args=[book.slug])
+        params = {"page_size": 1}
+        with self.assertQueryCountUnchanged(
+            execute=lambda: self.client.get(url, params),
+            make_more=lambda: params.update(page_size=8),
+        ) as comparison:
+            self.assertEqual(len(comparison.before.context["entries"]), 1)
+            self.assertEqual(len(comparison.after.context["entries"]), 8)
+
+    def test_selection_fragment_queries_do_not_grow_with_page_size(self):
+        user = self.factory.make_user()
+        book = self.factory.make_book(users=[user])
+        self.client.force_login(user)
+        for index in range(8):
+            self.factory.make_entry_with_related_objects(
+                user, book, shared=bool(index % 2)
+            )
+        url = reverse("entries", args=[book.slug])
+        params = {"page_size": 1}
+
+        def execute():
+            return self.client.post(
+                url + "?page_size=" + str(params["page_size"]),
+                {"update-selection": "page", "select-page": "all"},
+                headers={"HX-Request": "true"},
+            )
+
+        with self.assertQueryCountUnchanged(
+            execute=execute, make_more=lambda: params.update(page_size=8)
+        ) as comparison:
+            for response, count in (
+                (comparison.before, 1),
+                (comparison.after, 8),
+            ):
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.context["selected_count"], count)
+
+    def test_books_queries_do_not_grow_with_books_or_recent_entries(self):
+        user = self.factory.make_user()
+        book = self.factory.make_book(users=[user])
+        self.client.force_login(user)
+
+        def make_recent_entries(book):
+            return [
+                self.factory.make_entry_with_related_objects(
+                    user, book, when=date(2026, 11, day)
+                )
+                for day in range(1, 8)
+            ]
+
+        entries = make_recent_entries(book)
+
+        def make_more():
+            for _ in range(3):
+                other_book = self.factory.make_book(users=[user])
+                make_recent_entries(other_book)
+
+        with self.assertQueryCountUnchanged(
+            execute=lambda: self.client.get(reverse("books")),
+            make_more=make_more,
+        ) as comparison:
+            for response, count in (
+                (comparison.before, 1),
+                (comparison.after, 4),
+            ):
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(len(response.context["books"]), count)
+                for entry in entries[-5:]:
+                    self.assertContains(response, entry.what)
+                for entry in entries[:2]:
+                    self.assertNotContains(response, entry.what)
+                for displayed_book in response.context["books"]:
+                    self.assertEqual(len(displayed_book.latest_entries), 5)
+
+    def test_entries_account_choices_do_not_add_queries(self):
+        user = self.factory.make_user()
+        book = self.factory.make_book(users=[user])
+        self.client.force_login(user)
+        config = self.factory.make_parser_config(
+            country="US", when=[0], what=[1], amount=[2]
+        )
+        account = self.factory.make_account(users=[user], parser_config=config)
+        self.factory.make_entry(book=book, account=account, who=user)
+        args = [book.slug]
+
+        def make_more():
+            for index in range(7):
+                people = [user]
+                if index % 2:
+                    people.append(self.factory.make_user())
+                self.factory.make_account(users=people, parser_config=config)
+
+        with self.assertQueryCountUnchanged(
+            execute=lambda: self.client.get(reverse("entries", args=args)),
+            make_more=make_more,
+        ) as comparison:
+            for response in (comparison.before, comparison.after):
+                self.assertEqual(response.status_code, 200)
+                self.assertContains(response, account.name)
 
     def test_book_pages_and_forms_render(self):
         self.client.force_login(self.user)
@@ -3090,6 +3358,32 @@ class BulkTestCaseMixin:
 class BulkRemoveTestCase(BulkTestCaseMixin, BaseTestCase):
     action_name = "remove-selected"
 
+    def test_removal_preview_queries_do_not_grow_with_selection(self):
+        user = self.factory.make_user()
+        book = self.factory.make_book(users=[user])
+        self.client.force_login(user)
+        ids = [self.factory.make_entry_with_related_objects(user, book).pk]
+
+        def make_more():
+            ids.extend(
+                self.factory.make_entry_with_related_objects(user, book).pk
+                for _ in range(7)
+            )
+
+        with self.assertQueryCountUnchanged(
+            execute=lambda: self.client.post(
+                reverse("entries", args=[book.slug]),
+                {"remove-selected": "", "entry": ids},
+            ),
+            make_more=make_more,
+        ) as comparison:
+            for response, count in (
+                (comparison.before, 1),
+                (comparison.after, 8),
+            ):
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(len(response.context["entries"]), count)
+
     def test_book_in_context_on_remove_post(self):
         entries = [
             self.factory.make_entry(book=self.book, who=self.user)
@@ -3157,6 +3451,39 @@ class BulkRemoveTestCase(BulkTestCaseMixin, BaseTestCase):
 
 class BulkMergeTestCase(BulkTestCaseMixin, BaseTestCase):
     action_name = "merge-selected"
+
+    def test_merge_preview_reads_do_not_grow_with_selection(self):
+        user = self.factory.make_user()
+        book = self.factory.make_book(users=[user])
+        self.client.force_login(user)
+        account = self.factory.make_account(users=[user])
+        entries = []
+
+        def make_entries(count):
+            entries.extend(
+                self.factory.make_entry(book=book, account=account, who=user)
+                for _ in range(count)
+            )
+
+        make_entries(2)
+        # The dry run writes and rolls back one history record per entry.
+        with self.assertQueryCountUnchanged(
+            execute=lambda: self.client.post(
+                reverse("entries", args=[book.slug]),
+                {"merge-selected": "", "entry": [e.pk for e in entries]},
+            ),
+            make_more=lambda: make_entries(6),
+            query_filter=lambda query: query["sql"]
+            .lstrip()
+            .startswith("SELECT"),
+        ) as comparison:
+            for response, count in (
+                (comparison.before, 2),
+                (comparison.after, 8),
+            ):
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(len(response.context["entries"]), count)
+        self.assertEqual(book.entry_set.count(), 8)
 
 
 class BulkChangeAccountTestCase(BulkTestCaseMixin, BaseTestCase):

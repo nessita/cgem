@@ -242,7 +242,9 @@ class EntryForm(forms.ModelForm):
             data["tags"] = tags[0] if tags else ""
             kwargs["data"] = data
         super(EntryForm, self).__init__(*args, **kwargs)
-        self.fields["account"].queryset = Account.objects.by_book(book)
+        self.fields["account"].queryset = Account.objects.by_book(
+            book
+        ).prefetch_related("users")
         self.fields["asset"].queryset = Asset.objects.by_book(book)
         self.fields["tags"] = forms.ChoiceField(
             label="Tag",
@@ -338,9 +340,11 @@ class CSVExpenseForm(forms.Form):
     def __init__(self, book, *args, **kwargs):
         super(CSVExpenseForm, self).__init__(*args, **kwargs)
         accounts = Account.objects.by_book(book).exclude(parser_config=None)
-        self.fields["account"].queryset = accounts.select_related(
-            "parser_config"
-        ).prefetch_tagregexes()
+        self.fields["account"].queryset = (
+            accounts.select_related("parser_config")
+            .prefetch_related("users")
+            .prefetch_tagregexes()
+        )
 
     def clean(self):
         data = super(CSVExpenseForm, self).clean()
@@ -383,7 +387,7 @@ class AccountTransferForm(forms.Form):
 
     def __init__(self, book, *args, **kwargs):
         super(AccountTransferForm, self).__init__(*args, **kwargs)
-        accounts = Account.objects.by_book(book)
+        accounts = Account.objects.by_book(book).prefetch_related("users")
         self.fields["source_account"].queryset = accounts
         self.fields["target_account"].queryset = accounts
 
